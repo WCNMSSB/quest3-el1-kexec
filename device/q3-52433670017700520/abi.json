@@ -1,0 +1,11 @@
+{
+  "kernel_release": "5.10.246-g6a992f155fc1",
+  "linux_banner": "Linux version 5.10.246-g6a992f155fc1 (twsvcscm@35f9-f814-0004-0000.twshared32766.01.dkl3.tw.fbinfra.net) (Android (8508608, based on r450784e) clang version 14.0.7 (https://android.googlesource.com/toolchain/llvm-project 4c603efb0cca074e9238af8b4106c30add4418f6), LLD 14.0.7) #1 SMP PREEMPT Wed Jul 29 16:58:53 PDT 2026\n",
+  "exports": 14059,
+  "sha256": {
+    "boot.img": "8937304c3b1caf97ec9220a22bb7e402f6a8cbd5b5f413173f8b35cb6f7df5e4",
+    "Image": "07417c0af9a0f0cd9337dd2adb48638c4d071e1a80af6c9e52e0d4a441e9e2d3",
+    "stock.config": "fa0342f1b1dc12d2a723ecb1e390877b31f729480ad8328a89c1b5ae6b1f9a99",
+    "stock.symvers": "ce1e1a2c8b8e8332a33214cf9bd54d64f4a3a6fc01f2e4def4dad30e8510281c"
+  }
+}

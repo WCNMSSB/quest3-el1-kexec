@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -50,7 +51,21 @@ def main():
     parser.add_argument("--initramfs", required=True, help="first-boot initramfs")
     parser.add_argument("--kernel-release", default="",
                         help="the target's include/config/kernel.release")
+    parser.add_argument("--profile", help="device profile directory (stock ABI)")
     args = parser.parse_args()
+
+    if args.profile:
+        profile = os.path.abspath(args.profile)
+        with open(os.path.join(profile, "abi.json"), encoding="utf-8") as handle:
+            abi = json.load(handle)
+        for name in ("stock.config", "stock.symvers"):
+            if sha256(os.path.join(profile, name)) != abi["sha256"][name]:
+                raise SystemExit("profile checksum mismatch: " + name)
+        subprocess.run([
+            sys.executable, "-B", os.path.join(HERE, "scripts", "check-module-abi.py"),
+            "--symvers", os.path.join(profile, "stock.symvers"),
+            "--vermagic", abi["kernel_release"] + " SMP preempt mod_unload modversions aarch64",
+            args.module], check=True)
 
     os.makedirs(args.out, exist_ok=True)
     files = {}
@@ -61,7 +76,13 @@ def main():
     files["initramfs.cpio.gz"] = copy(args.initramfs,
                                       os.path.join(args.out, "initramfs.cpio.gz"))
     files["bringup.sh"] = copy(os.path.join(HERE, "scripts", "bringup.sh"),
-                               os.path.join(args.out, "bringup.sh"), 0o755)
+                                os.path.join(args.out, "bringup.sh"), 0o755)
+    if args.profile:
+        files["device-profile.sh"] = copy(
+            os.path.join(args.profile, "device-profile.sh"),
+            os.path.join(args.out, "device-profile.sh"))
+        files["stock-abi.json"] = copy(os.path.join(args.profile, "abi.json"),
+                                       os.path.join(args.out, "stock-abi.json"))
 
     release = ""
     if args.kernel_release and os.path.isfile(args.kernel_release):
@@ -73,7 +94,7 @@ def main():
         json.dump(manifest, handle, indent=2, sort_keys=True)
         handle.write("\n")
 
-    with open(os.path.join(args.out, "SHA256SUMS"), "w", encoding="utf-8") as handle:
+    with open(os.path.join(args.out, "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as handle:
         for name in sorted(files):
             handle.write("%s  %s\n" % (files[name]["sha256"], name))
 

@@ -37,6 +37,8 @@ if [[ $mode == check ]]; then
     check_args=(-k KBUILD_MODPOST_WARN=1 KBUILD_MODPOST_NOFINAL=1)
     printf 'Candidate compile/native link only; no stock symbol/CRC validation or .ko generation.\n'
 fi
+module_dir=${QUEST_EL1_MODULE_DIR:-$root/kernel}
+[[ -f $module_dir/Kbuild ]] || { echo "Missing module Kbuild: $module_dir" >&2; exit 1; }
 exec make -C "$kdir" ARCH=arm64 LLVM="${LLVM:-1}" LLVM_IAS="${LLVM_IAS:-1}" \
     REAL_CC="${REAL_CC:-clang}" CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}" \
-    M="$root/kernel" -j"$jobs" "${check_args[@]}" modules
+    M="$module_dir" -j"$jobs" "${check_args[@]}" modules

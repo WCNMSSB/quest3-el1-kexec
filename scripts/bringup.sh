@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Quest 3S handoff bring-up, run ON the device through adb + su.
+# Quest 3 / Quest 3S handoff bring-up, run ON the device through adb + su.
 #
 #   adb push <package>/ /data/local/tmp/q3s/
 #   adb shell su -c 'sh /data/local/tmp/q3s/bringup.sh stage1'
@@ -20,10 +20,28 @@
 #   KERNEL_BASE  INITRD_ADDR  DTB_ADDR  IMAGE  INITRD  DTB
 #   ALLOW_TEE (default 1)  REMOTE_PROCS (default pas, "none" to skip)
 #   DISABLE_QSEECOM (default 1; set 0 to keep qseecom for a stock Android ramdisk)
+#   QUEST_DIR (default: directory containing this script; Q3S_DIR still supported)
 
 set -u
 
-DIR=${Q3S_DIR:-/data/local/tmp/q3s}
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+DIR=${QUEST_DIR:-${Q3S_DIR:-$SCRIPT_DIR}}
+# A packaged profile pins the stock ABI; do not borrow another headset's ABI.
+if [ -f "$DIR/device-profile.sh" ]; then
+    . "$DIR/device-profile.sh"
+    [ "$(uname -r)" = "$STOCK_RELEASE" ] || {
+        echo "FAILED: stock kernel mismatch; expected $STOCK_RELEASE" >&2
+        exit 1
+    }
+    [ "$(getprop ro.product.device)" = "$STOCK_DEVICE" ] || {
+        echo "FAILED: device mismatch; expected $STOCK_DEVICE" >&2
+        exit 1
+    }
+    [ "$(getprop ro.build.version.incremental)" = "$STOCK_BUILD" ] || {
+        echo "FAILED: firmware mismatch; expected $STOCK_BUILD" >&2
+        exit 1
+    }
+fi
 LOG="$DIR/bringup.log"
 MODULE="$DIR/quest_el1_kexec.ko"
 TOOL="$DIR/quest-el1"
@@ -87,11 +105,11 @@ stage1() {
         # so otherwise their DMA keeps writing into the RAM we hand over.
         # shellcheck disable=SC2046
         run insmod "$MODULE" $(module_args)
-        run sh -c "cat $DEV > $REPORT"
     fi
+    cat "$DEV" > "$REPORT" || die "cannot refresh report"
     [ -s "$REPORT" ] || die "empty report"
     if ! tail -n 1 "$REPORT" | grep -qx 'end'; then
-        say "WARNING: report is truncated (no 'end' line); re-read $DEV"
+        die "report is truncated (no 'end' line)"
     fi
     grep -E '^(current_el|arch_check|tcr_el1|cpus|watchdog|gh-watchdog|driver|rproc|rmem|secure_summary|dmabuf_summary)' "$REPORT" |
         tee -a "$LOG" >/dev/null

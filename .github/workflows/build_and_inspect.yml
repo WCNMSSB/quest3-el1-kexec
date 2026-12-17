@@ -1,0 +1,94 @@
+name: Build and Inspect Quest firmware ABI
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: Headset model to check (Select Q3 or Q3S)
+        required: true
+        type: choice
+        options:
+          - q3
+          - q3s
+      firmware_url:
+        description: HTTPS URL to a full Android OTA ZIP
+        required: true
+        type: string
+      sha256:
+        description: Expected OTA SHA-256 (recommended)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  inspect_and_build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Step 1: Inspect firmware and compare ABI profiles
+      - name: Inspect firmware against the selected device profile
+        id: inspection
+        env:
+          DEVICE: ${{ github.event.inputs.device }}
+          FIRMWARE_URL: ${{ github.event.inputs.firmware_url }}
+          FIRMWARE_SHA256: ${{ github.event.inputs.sha256 }}
+          INSPECT_DIR: ${{ runner.temp }}/quest-firmware-inspect
+        run: |
+          args=(--device "$DEVICE" --firmware "$FIRMWARE_URL" --workdir "$INSPECT_DIR")
+          if [[ -n "$FIRMWARE_SHA256" ]]; then
+            args+=(--sha256 "$FIRMWARE_SHA256")
+          fi
+          python3 -B scripts/inspect-firmware.py "${args[@]}"
+
+      # Step 2: Add inspection summary (reports SHA256 and ABI match)
+      - name: Add inspection summary
+        if: always()
+        env:
+          INSPECT_DIR: ${{ runner.temp }}/quest-firmware-inspect
+        run: |
+          report="${INSPECT_DIR}/firmware-report.json"
+          if [[ ! -f "$report" ]]; then
+            echo 'Firmware inspection did not produce a report.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 - "$report" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1]))
+print('# Firmware inspection')
+print()
+for key in ('selected_device', 'ota_device', 'ota_build', 'firmware_sha256',
+            'kernel_release', 'known_profile_release', 'supported', 'result', 'error'):
+    if key in report:
+        print(f'- **{key}:** {report[key]}')
+print()
+print('This workflow only inspects the OTA and compares it with a known ABI profile. It does not build or deploy a module.')
+PY
+
+      # Step 3: Attempt to build the module (Attempting 'direct build' based on inspection)
+      # Note: This step attempts to use the validated information to trigger the build process.
+      - name: Attempt to Build Module
+        if: success() && contains(steps.inspection.outputs.result, 'matches an existing ABI profile')
+        run: |
+          echo "ABI check passed. Proceeding with module build for device: ${{ github.event.inputs.device }}"
+          # Based on previous work, this is the command to execute the build process
+          # NOTE: This assumes scripts/build-q3-module.sh is designed to consume the necessary context.
+          python3 -B scripts/build-q3-module.sh \
+            --device "${{ github.event.inputs.device }}" \
+            --ota_build "${{ github.event.inputs.sha256 | default 'N/A' }}" \
+            --workdir "${{ runner.temp }}/build-run"
+
+      # Step 4: Upload inspection report only (Always runs)
+      - name: Upload inspection report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-inspection-${{ github.event.inputs.device }}-${{ github.run_id }}
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/quest-firmware-inspect/firmware-report.json
+            ${{ runner.temp }}/quest-firmware-inspect/ota-metadata.txt

@@ -16,10 +16,6 @@ on:
         description: HTTPS URL to a full Android OTA ZIP
         required: true
         type: string
-      sha256:
-        description: Expected OTA SHA-256 (recommended)
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -35,14 +31,10 @@ jobs:
         env:
           DEVICE: ${{ inputs.device }}
           FIRMWARE_URL: ${{ inputs.firmware_url }}
-          FIRMWARE_SHA256: ${{ inputs.sha256 }}
           INSPECT_DIR: ${{ runner.temp }}/quest-firmware-inspect
         run: |
-          args=(--device "$DEVICE" --firmware "$FIRMWARE_URL" --workdir "$INSPECT_DIR")
-          if [[ -n "$FIRMWARE_SHA256" ]]; then
-            args+=(--sha256 "$FIRMWARE_SHA256")
-          fi
-          python3 -B scripts/inspect-firmware.py "${args[@]}"
+          python3 -B scripts/inspect-firmware.py \
+            --device "$DEVICE" --firmware "$FIRMWARE_URL" --workdir "$INSPECT_DIR"
 
       - name: Add inspection summary
         if: always()
@@ -59,8 +51,8 @@ jobs:
           report = json.load(open(sys.argv[1]))
           print('# Firmware inspection')
           print()
-          for key in ('selected_device', 'ota_device', 'ota_build', 'kernel_release',
-                      'known_profile_release', 'supported', 'result', 'error'):
+          for key in ('selected_device', 'ota_device', 'ota_build', 'firmware_sha256',
+                      'kernel_release', 'known_profile_release', 'supported', 'result', 'error'):
               if key in report:
                   print(f'- **{key}:** {report[key]}')
           print()

@@ -1,4 +1,5 @@
 name: Build and Inspect Quest firmware ABI
+
 on:
   workflow_dispatch:
     inputs:
@@ -17,25 +18,35 @@ on:
         description: Expected OTA SHA-256 (recommended)
         required: false
         type: string
+      stock_sha:
+        description: Optional kernel source commit override (leave empty for known candidate)
+        required: false
+        type: string
 
 permissions:
   contents: read
 
+env:
+  STOCK_REPO: https://github.com/facebookincubator/oculus-linux-kernel
+  CLANG_REV: clang-r450784e
+  CLANG_REF: refs/heads/android14-release
+  MAKEFLAGS_K: ARCH=arm64 LLVM=1 LLVM_IAS=1 REAL_CC=clang CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=
+
 jobs:
   inspect_and_build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Step 1: Inspect firmware and compare ABI profiles
+      # Step 1: Inspect firmware and export match result to GITHUB_OUTPUT
       - name: Inspect firmware against the selected device profile
         id: inspection
         env:
-          DEVICE: ${{ github.event.inputs.device }}
-          FIRMWARE_URL: ${{ github.event.inputs.firmware_url }}
-          FIRMWARE_SHA256: ${{ github.event.inputs.sha256 }}
+          DEVICE: ${{ inputs.device }}
+          FIRMWARE_URL: ${{ inputs.firmware_url }}
+          FIRMWARE_SHA256: ${{ inputs.sha256 }}
           INSPECT_DIR: ${{ runner.temp }}/quest-firmware-inspect
         run: |
           args=(--device "$DEVICE" --firmware "$FIRMWARE_URL" --workdir "$INSPECT_DIR")
@@ -44,7 +55,19 @@ jobs:
           fi
           python3 -B scripts/inspect-firmware.py "${args[@]}"
 
-      # Step 2: Add inspection summary (reports SHA256 and ABI match)
+          report="${INSPECT_DIR}/firmware-report.json"
+          if [[ -f "$report" ]]; then
+            python3 - "$report" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"supported={str(bool(data.get('supported', False))).lower()}")
+          print(f"result={data.get('result', '')}")
+          print(f"kernel_release={data.get('kernel_release', '')}")
+          print(f"ota_build={data.get('ota_build', '')}")
+          PY
+          fi
+
+      # Step 2: Write inspection summary
       - name: Add inspection summary
         if: always()
         env:
@@ -56,39 +79,198 @@ jobs:
             exit 0
           fi
           python3 - "$report" >> "$GITHUB_STEP_SUMMARY" <<'PY'
-import json, sys
-report = json.load(open(sys.argv[1]))
-print('# Firmware inspection')
-print()
-for key in ('selected_device', 'ota_device', 'ota_build', 'firmware_sha256',
-            'kernel_release', 'known_profile_release', 'supported', 'result', 'error'):
-    if key in report:
-        print(f'- **{key}:** {report[key]}')
-print()
-print('This workflow only inspects the OTA and compares it with a known ABI profile. It does not build or deploy a module.')
-PY
+          import json, sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          print('# Firmware inspection')
+          print()
+          for key in ('selected_device', 'ota_device', 'ota_build', 'firmware_sha256',
+                      'kernel_release', 'known_profile_release', 'supported', 'result', 'error'):
+              if key in report:
+                  print(f'- **{key}:** {report[key]}')
+          PY
 
-      # Step 3: Attempt to build the module (Attempting 'direct build' based on inspection)
-      # Note: This step attempts to use the validated information to trigger the build process.
-      - name: Attempt to Build Module
-        if: success() && contains(steps.inspection.outputs.result, 'matches an existing ABI profile')
+      # Step 3: Select device-specific profile parameters
+      - name: Resolve device build profile
+        id: profile
+        if: success() && steps.inspection.outputs.supported == 'true'
+        env:
+          DEVICE: ${{ inputs.device }}
+          STOCK_SHA_OVERRIDE: ${{ inputs.stock_sha }}
         run: |
-          echo "ABI check passed. Proceeding with module build for device: ${{ github.event.inputs.device }}"
-          # Based on previous work, this is the command to execute the build process
-          # NOTE: This assumes scripts/build-q3-module.sh is designed to consume the necessary context.
-          python3 -B scripts/build-q3-module.sh \
-            --device "${{ github.event.inputs.device }}" \
-            --ota_build "${{ github.event.inputs.sha256 | default 'N/A' }}" \
-            --workdir "${{ runner.temp }}/build-run"
+          if [[ "$DEVICE" == "q3" ]]; then
+            source device/q3-52433670017700520/device-profile.sh
+            stock_sha="${STOCK_SHA_OVERRIDE:-e4fa3d36dd19b3c1d25ae8a6a7584618c0b71cc1}"
+            expected_sublevel="246"
+            device_config="device/q3-52433670017700520/stock.config"
+            device_symvers="device/q3-52433670017700520/stock.symvers"
+            localversion="-g6a992f155fc1"
+          elif [[ "$DEVICE" == "q3s" ]]; then
+            STOCK_RELEASE="5.10.240-g9cb2f620a9a8"
+            stock_sha="${STOCK_SHA_OVERRIDE:-729ec6c4b2086454e0157cbc810f5a460789cc67}"
+            expected_sublevel="240"
+            device_config="device/stock-5.10.240-g9cb2f620a9a8.config"
+            device_symvers="device/stock-5.10.240-g9cb2f620a9a8.symvers"
+            localversion="-g9cb2f620a9a8"
+          else
+            echo "Unsupported device: $DEVICE" >&2
+            exit 1
+          fi
 
-      # Step 4: Upload inspection report only (Always runs)
-      - name: Upload inspection report only
+          {
+            echo "stock_sha=$stock_sha"
+            echo "expected_sublevel=$expected_sublevel"
+            echo "device_release=$STOCK_RELEASE"
+            echo "device_config=$device_config"
+            echo "device_symvers=$device_symvers"
+            echo "localversion=$localversion"
+          } >> "$GITHUB_OUTPUT"
+
+      # Step 4: Install host build dependencies (includes ripgrep required by build-module.sh)
+      - name: Install build dependencies
+        if: success() && steps.inspection.outputs.supported == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio \
+            ripgrep python3 gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Cache stock kernel tree and Android clang
+        id: cache
+        if: success() && steps.inspection.outputs.supported == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/stock
+            ~/clang
+          key: quest-${{ inputs.device }}-${{ steps.profile.outputs.stock_sha }}-${{ env.CLANG_REV }}-v1
+
+      - name: Fetch stock kernel source and Android clang
+        if: success() && steps.inspection.outputs.supported == 'true' && steps.cache.outputs.cache-hit != 'true'
+        env:
+          STOCK_SHA: ${{ steps.profile.outputs.stock_sha }}
+          EXPECTED_SUBLEVEL: ${{ steps.profile.outputs.expected_sublevel }}
+        run: |
+          mkdir -p ~/stock
+          git -C ~/stock init -q
+          git -C ~/stock remote add origin "$STOCK_REPO" 2>/dev/null || true
+          git -C ~/stock fetch -q --depth 1 origin "$STOCK_SHA"
+          git -C ~/stock checkout -q --detach FETCH_HEAD
+          git -C ~/stock log -1 --format='%H %s' | tee source-revision.txt
+          grep -qx "SUBLEVEL = ${EXPECTED_SUBLEVEL}" ~/stock/Makefile || {
+            echo "Candidate source is not Linux 5.10.${EXPECTED_SUBLEVEL}" >&2
+            exit 1
+          }
+
+          mkdir -p ~/clang
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/clang.tgz" \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$CLANG_REF/$CLANG_REV.tar.gz"
+          tar -xzf "$RUNNER_TEMP/clang.tgz" -C ~/clang
+          rm -f "$RUNNER_TEMP/clang.tgz"
+
+      # Step 5: Configure, diff-check, and prepare stock kernel output tree
+      - name: Configure and prepare stock kernel output
+        if: success() && steps.inspection.outputs.supported == 'true'
+        env:
+          DEVICE_RELEASE: ${{ steps.profile.outputs.device_release }}
+          DEVICE_CONFIG: ${{ steps.profile.outputs.device_config }}
+          DEVICE_SYMVERS: ${{ steps.profile.outputs.device_symvers }}
+          LOCALVERSION_STR: ${{ steps.profile.outputs.localversion }}
+        run: |
+          export PATH="$HOME/clang/bin:$PATH"
+          clang --version | tee clang-version.txt
+
+          KERNEL_OUT="$RUNNER_TEMP/kernel-out"
+          rm -rf "$KERNEL_OUT"
+          mkdir -p "$KERNEL_OUT"
+
+          cd ~/stock
+          cp "$GITHUB_WORKSPACE/$DEVICE_CONFIG" "$KERNEL_OUT/.config"
+          scripts/config --file "$KERNEL_OUT/.config" \
+            --set-str LOCALVERSION "$LOCALVERSION_STR" \
+            -d LOCALVERSION_AUTO -d DEBUG_INFO_BTF -d DEBUG_INFO
+          make -s $MAKEFLAGS_K O="$KERNEL_OUT" olddefconfig
+
+          python3 - "$GITHUB_WORKSPACE/$DEVICE_CONFIG" "$KERNEL_OUT/.config" "$GITHUB_WORKSPACE/config-diff.txt" <<'PY'
+          import re, sys
+          def read(path):
+              values = {}
+              for line in open(path, encoding="utf-8"):
+                  match = re.match(r'(CONFIG_\w+)=(.*)|# (CONFIG_\w+) is not set', line)
+                  if match:
+                      values[match[1] or match[3]] = match[2] if match[1] else 'n'
+              return values
+          device, built = map(read, sys.argv[1:3])
+          allowed = re.compile(r'CONFIG_(LOCALVERSION|LOCALVERSION_AUTO|CC_VERSION_TEXT|DEBUG_INFO\w*|PAHOLE_HAS\w*|CC_CAN_LINK\w*)')
+          changes = [(key, device.get(key, 'n'), built.get(key, 'n'))
+                     for key in sorted(device.keys() | built.keys())
+                     if device.get(key, 'n') != built.get(key, 'n')]
+          with open(sys.argv[3], 'w', encoding="utf-8") as report:
+              for key, old, new in changes:
+                  report.write(f'{key}: device={old} source={new}\n')
+          print('configuration differences:', len(changes))
+          for key, old, new in changes:
+              print(f'  {key}: device={old} source={new}')
+          unexpected = [key for key, _, _ in changes if not allowed.fullmatch(key)]
+          if unexpected:
+              sys.exit('Source/config mismatch; refusing to build ABI module: ' + ', '.join(unexpected))
+          PY
+
+          release=$(make -s $MAKEFLAGS_K O="$KERNEL_OUT" kernelrelease)
+          echo "kernel.release=$release"
+          test "$release" = "$DEVICE_RELEASE" || {
+            echo "Expected $DEVICE_RELEASE, got $release" >&2
+            exit 1
+          }
+          grep -qx 'CONFIG_MODVERSIONS=y' "$KERNEL_OUT/.config"
+          grep -qx 'CONFIG_MODULES=y' "$KERNEL_OUT/.config"
+
+          make -s $MAKEFLAGS_K O="$KERNEL_OUT" -j"$(nproc)" modules_prepare
+          cp "$GITHUB_WORKSPACE/$DEVICE_SYMVERS" "$KERNEL_OUT/Module.symvers"
+
+      # Step 6: Build quest_el1_kexec.ko and verify full ABI (vermagic + CRCs)
+      - name: Build and verify quest_el1_kexec.ko
+        if: success() && steps.inspection.outputs.supported == 'true'
+        env:
+          DEVICE: ${{ inputs.device }}
+          DEVICE_RELEASE: ${{ steps.profile.outputs.device_release }}
+          DEVICE_SYMVERS: ${{ steps.profile.outputs.device_symvers }}
+        run: |
+          export PATH="$HOME/clang/bin:$PATH"
+          KERNEL_OUT="$RUNNER_TEMP/kernel-out"
+          MODULE_OUT="$RUNNER_TEMP/module-build"
+          rm -rf "$MODULE_OUT" dist
+          mkdir -p dist
+
+          if [[ "$DEVICE" == "q3" ]]; then
+            QUEST_EL1_JOBS=$(nproc) bash scripts/build-q3-module.sh \
+              "$KERNEL_OUT" "$MODULE_OUT" 2>&1 | tee module-build.log
+            BUILT_KO="$MODULE_OUT/kernel/quest_el1_kexec.ko"
+          else
+            QUEST_EL1_JOBS=$(nproc) bash scripts/build-module.sh \
+              "$KERNEL_OUT" 2>&1 | tee module-build.log
+            BUILT_KO="kernel/quest_el1_kexec.ko"
+            python3 scripts/check-module-abi.py --symvers "$DEVICE_SYMVERS" \
+              --vermagic "$DEVICE_RELEASE SMP preempt mod_unload modversions aarch64" \
+              "$BUILT_KO"
+          fi
+
+          cp "$BUILT_KO" dist/quest_el1_kexec.ko
+          llvm-objdump -h dist/quest_el1_kexec.ko | tee module-sections.txt
+          (cd dist && sha256sum quest_el1_kexec.ko | tee quest_el1_kexec.ko.sha256)
+
+      # Step 7: Upload inspection report and built module artifacts
+      - name: Upload inspection report and module
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: firmware-inspection-${{ github.event.inputs.device }}-${{ github.run_id }}
+          name: quest-el1-${{ inputs.device }}-${{ github.run_id }}
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 14
           path: |
             ${{ runner.temp }}/quest-firmware-inspect/firmware-report.json
             ${{ runner.temp }}/quest-firmware-inspect/ota-metadata.txt
+            source-revision.txt
+            clang-version.txt
+            config-diff.txt
+            module-build.log
+            module-sections.txt
+            dist/

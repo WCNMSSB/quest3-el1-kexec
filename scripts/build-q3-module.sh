@@ -44,7 +44,8 @@ for subdir in ('kernel', 'include'):
                                                  'Module.symvers', 'modules.order',
                                                  '.tmp_versions', '.thinlto-cache'))
 PY
-QUEST_EL1_MODULE_DIR="$output/kernel" bash "$root/scripts/build-module.sh" "$kdir"
+LOCALVERSION= QUEST_EL1_MODULE_DIR="$output/kernel" \
+    bash "$root/scripts/build-module.sh" "$kdir"
 python3 "$root/scripts/check-module-abi.py" --symvers "$profile/stock.symvers" \
     --vermagic "$STOCK_RELEASE SMP preempt mod_unload modversions aarch64" \
     "$output/kernel/quest_el1_kexec.ko"

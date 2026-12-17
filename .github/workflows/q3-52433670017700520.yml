@@ -22,7 +22,7 @@ env:
   DEVICE_RELEASE: 5.10.246-g6a992f155fc1
   DEVICE_CONFIG: device/q3-52433670017700520/stock.config
   DEVICE_SYMVERS: device/q3-52433670017700520/stock.symvers
-  MAKEFLAGS_K: ARCH=arm64 LLVM=1 LLVM_IAS=1 REAL_CC=clang CROSS_COMPILE=aarch64-linux-gnu-
+  MAKEFLAGS_K: ARCH=arm64 LLVM=1 LLVM_IAS=1 REAL_CC=clang CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=
 
 jobs:
   module:
@@ -71,12 +71,13 @@ jobs:
           export PATH="$HOME/clang/bin:$PATH"
           clang --version | tee clang-version.txt
           cd ~/stock
-          mkdir -p out
-          cp "$GITHUB_WORKSPACE/$DEVICE_CONFIG" out/.config
-          scripts/config --file out/.config --set-str LOCALVERSION "-g6a992f155fc1" \
+          KERNEL_OUT="$RUNNER_TEMP/q3-kernel-out"
+          mkdir -p "$KERNEL_OUT"
+          cp "$GITHUB_WORKSPACE/$DEVICE_CONFIG" "$KERNEL_OUT/.config"
+          scripts/config --file "$KERNEL_OUT/.config" --set-str LOCALVERSION "-g6a992f155fc1" \
             -d LOCALVERSION_AUTO -d DEBUG_INFO_BTF -d DEBUG_INFO
-          make -s $MAKEFLAGS_K O=out olddefconfig
-          python3 - "$GITHUB_WORKSPACE/$DEVICE_CONFIG" out/.config config-diff.txt <<'PY'
+          make -s $MAKEFLAGS_K O="$KERNEL_OUT" olddefconfig
+          python3 - "$GITHUB_WORKSPACE/$DEVICE_CONFIG" "$KERNEL_OUT/.config" config-diff.txt <<'PY'
           import re, sys
           def read(path):
               values = {}
@@ -100,22 +101,22 @@ jobs:
           if unexpected:
               sys.exit('Source/config mismatch; refusing to build ABI module: ' + ', '.join(unexpected))
           PY
-          release=$(make -s $MAKEFLAGS_K O=out kernelrelease)
+          release=$(make -s $MAKEFLAGS_K O="$KERNEL_OUT" kernelrelease)
           echo "kernel.release=$release"
           test "$release" = "$DEVICE_RELEASE" || {
             echo "Expected $DEVICE_RELEASE, got $release" >&2; exit 1;
           }
           grep -qx 'CONFIG_MODVERSIONS=y' out/.config
           grep -qx 'CONFIG_MODULES=y' out/.config
-          make -s $MAKEFLAGS_K O=out -j"$(nproc)" modules_prepare
-          cp "$GITHUB_WORKSPACE/$DEVICE_SYMVERS" out/Module.symvers
+          make -s $MAKEFLAGS_K O="$KERNEL_OUT" -j"$(nproc)" modules_prepare
+          cp "$GITHUB_WORKSPACE/$DEVICE_SYMVERS" "$KERNEL_OUT/Module.symvers"
 
       - name: Build and verify Q3 module ABI
         run: |
           export PATH="$HOME/clang/bin:$PATH"
           mkdir -p "$RUNNER_TEMP/q3-build"
           QUEST_EL1_JOBS=$(nproc) bash scripts/build-q3-module.sh \
-            ~/stock/out "$RUNNER_TEMP/q3-build/module" 2>&1 | tee module-build.log
+            "$RUNNER_TEMP/q3-kernel-out" "$RUNNER_TEMP/q3-build/module" 2>&1 | tee module-build.log
           mkdir -p dist
           cp "$RUNNER_TEMP/q3-build/module/kernel/quest_el1_kexec.ko" dist/
           llvm-objdump -h dist/quest_el1_kexec.ko | tee module-sections.txt

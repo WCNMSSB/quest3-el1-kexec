@@ -24,7 +24,7 @@ jobs:
           python3 -m py_compile scripts/prepare-image.py tests/test_*.py \
                  scripts/stock-symvers.py scripts/check-module-abi.py \
                  scripts/device-package.py scripts/extract-stock-ota.py \
-                 scripts/prepare-stock-profile.py
+                 scripts/prepare-stock-profile.py scripts/inspect-firmware.py
           python3 scripts/device-package.py --help >/dev/null
 
   cli-arm64:

@@ -65,11 +65,26 @@ QUEST_EL1_OUTPUT=../q3-adaptation-work/bin/quest-el1-aarch64 \
 `5243367.3220.520` 等同系列快照也不能直接视为本版本对应源码。
 构建必须校验源码配置差异、所有导入 CRC 和完整 vermagic；只改 release 字符串不能证明结构布局兼容。
 
+## 固件识别（Q3 / Q3S）
+
+`inspect-firmware.py` 接受 HTTPS OTA 链接或本地 full OTA，显式选择 `q3` / `q3s`，
+校验 OTA、读取设备代号和内核 release，并比对仓库已有配置与 ABI 文件。所有下载、解包和
+JSON 报告写到项目外的**新目录**；可选 `--sha256` 固定下载内容：
+
+```sh
+python -B scripts/inspect-firmware.py --device q3 \
+    --firmware "https://example.invalid/full-ota.zip" \
+    --sha256 <64位SHA256> --workdir ../q3-adaptation-work/inspect-run
+```
+
+把 `q3` 换为 `q3s` 可检查 Quest 3S。脚本只报告是否匹配已知 ABI 档案，**不构建或打包 `.ko`**；
+未知固件版本会 fail closed。支持 Android full OTA，不支持增量 OTA。
+
 ## GitHub Actions 构建
 
 `.github/workflows/q3-52433670017700520.yml` 是手动触发的实验构建：
 在 GitHub Actions 页面选择 **Quest 3 stock-ABI module build**，默认源码提交
-`e4fa3d36...` 来自公开 Quest 3 5.10.246 分支。这个提交已确认内核大版本，但不宣称它就是 Meta 私有固件的精确源码。
+`e4fa3d36...` 来自公开 Quest 3 5.10.246 分支。这个提交已确认内核大版本，但不宣称它就是 Meta 私有固件的精确源码。构建输出放在 runner 临时目录，并显式传 `LOCALVERSION=`，避免未打 tag 的源码提交给 release 自动加 `+`。
 
 工作流只有在 `olddefconfig` 后的设备配置差异符合白名单、生成 release 精确等于
 `5.10.246-g6a992f155fc1` 后才构建。随后在项目外复制模块源码，按 Q3 符号表构建，

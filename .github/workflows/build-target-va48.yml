@@ -1,0 +1,202 @@
+name: Build Quest 3 VA48 Target Kernel (Image.el1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: Target kernel repository URL
+        required: true
+        default: https://github.com/WCNMSSB/oculus-linux-kernel
+        type: string
+      kernel_ref:
+        description: Branch, tag, or commit SHA
+        required: true
+        default: WCNMSSBKernel-Quest3
+        type: string
+      base_config:
+        description: Base stock config path inside this repo
+        required: true
+        default: device/q3-52433670017700520/stock.config
+        type: string
+      localversion:
+        description: LOCALVERSION suffix for the target kernel
+        required: true
+        default: -WCNMSSBKernel-Quest3
+        type: string
+      enable_gpu_va48:
+        description: Enable CONFIG_QCOM_KGSL_GPU_VA48=y
+        required: false
+        default: true
+        type: boolean
+      build_modules:
+        description: Also build loadable modules alongside Image
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CLANG_REV: clang-r450784e
+  CLANG_REF: refs/heads/android14-release
+  MAKEFLAGS_K: ARCH=arm64 LLVM=1 LLVM_IAS=1 REAL_CC=clang CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=
+
+jobs:
+  build_target:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Checkout loader repository (for base config and prepare-image.py)
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio \
+            python3 python3-pip gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          python3 -m pip install --quiet pyelftools
+
+      - name: Cache Android clang r450784e
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/clang
+          key: q3-target-clang-${{ env.CLANG_REV }}-v1
+
+      - name: Fetch Android clang r450784e
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/clang
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/clang.tgz" \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$CLANG_REF/$CLANG_REV.tar.gz"
+          tar -xzf "$RUNNER_TEMP/clang.tgz" -C ~/clang
+          rm -f "$RUNNER_TEMP/clang.tgz"
+
+      - name: Fetch target kernel source
+        env:
+          KERNEL_REPO: ${{ inputs.kernel_repo }}
+          KERNEL_REF: ${{ inputs.kernel_ref }}
+        run: |
+          mkdir -p ~/kernel
+          git -C ~/kernel init -q
+          git -C ~/kernel remote add origin "$KERNEL_REPO"
+          git -C ~/kernel fetch -q --depth 1 origin "$KERNEL_REF"
+          git -C ~/kernel checkout -q --detach FETCH_HEAD
+          git -C ~/kernel log -1 --format='%H %s' | tee source-revision.txt
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' ~/kernel/Makefile | tee kernel-makefile-version.txt
+
+      - name: Configure kernel with VA48 fragment
+        env:
+          BASE_CONFIG: ${{ inputs.base_config }}
+          LOCALVERSION_STR: ${{ inputs.localversion }}
+          ENABLE_GPU_VA48: ${{ inputs.enable_gpu_va48 }}
+        run: |
+          export PATH="$HOME/clang/bin:$PATH"
+          clang --version | tee clang-version.txt
+
+          OUT="$RUNNER_TEMP/target-out"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+
+          if [[ ! -f "$GITHUB_WORKSPACE/$BASE_CONFIG" ]]; then
+            echo "Base config not found: $BASE_CONFIG" >&2
+            exit 1
+          fi
+
+          cat > "$RUNNER_TEMP/va48.fragment" <<EOF
+          CONFIG_ARM64_VA_BITS=48
+          CONFIG_ARM64_KERNEL_VA_BITS=39
+          CONFIG_PGTABLE_LEVELS=4
+          CONFIG_ARM64_VA_BITS_48=y
+          # CONFIG_ARM64_VA_BITS_39 is not set
+          CONFIG_LTO_CLANG_THIN=y
+          # CONFIG_LTO_CLANG_FULL is not set
+          # CONFIG_DEBUG_INFO is not set
+          # CONFIG_DEBUG_INFO_BTF is not set
+          # CONFIG_LOCALVERSION_AUTO is not set
+          CONFIG_LOCALVERSION="$LOCALVERSION_STR"
+          EOF
+
+          if [[ "$ENABLE_GPU_VA48" == "true" ]]; then
+            cat >> "$RUNNER_TEMP/va48.fragment" <<'EOF'
+          CONFIG_QCOM_KGSL=m
+          CONFIG_QCOM_KGSL_GPU_VA48=y
+          EOF
+          fi
+
+          cd ~/kernel
+          cp "$GITHUB_WORKSPACE/$BASE_CONFIG" "$OUT/.config"
+          scripts/kconfig/merge_config.sh -m -O "$OUT" "$OUT/.config" "$RUNNER_TEMP/va48.fragment"
+          make -s $MAKEFLAGS_K O="$OUT" olddefconfig
+
+          echo "== Effective VA48 configuration ==" | tee "$GITHUB_WORKSPACE/va48-check.txt"
+          grep -E '^CONFIG_(ARM64_VA_BITS|ARM64_KERNEL_VA_BITS|PGTABLE_LEVELS|ARM64_VA_BITS_48|QCOM_KGSL|QCOM_KGSL_GPU_VA48|LOCALVERSION|LTO_CLANG_THIN|MODULES|MODVERSIONS)=' "$OUT/.config" | tee -a "$GITHUB_WORKSPACE/va48-check.txt" || true
+
+          grep -qx 'CONFIG_ARM64_VA_BITS=48' "$OUT/.config" || {
+            echo "ERROR: CONFIG_ARM64_VA_BITS=48 did not stick after olddefconfig!" >&2
+            exit 1
+          }
+          grep -qx 'CONFIG_PGTABLE_LEVELS=4' "$OUT/.config" || {
+            echo "ERROR: CONFIG_PGTABLE_LEVELS=4 did not stick after olddefconfig!" >&2
+            exit 1
+          }
+
+          release=$(make -s $MAKEFLAGS_K O="$OUT" kernelrelease)
+          echo "kernel.release=$release" | tee "$GITHUB_WORKSPACE/kernel.release"
+
+      - name: Build Image (and optional modules)
+        env:
+          BUILD_MODULES: ${{ inputs.build_modules }}
+        run: |
+          export PATH="$HOME/clang/bin:$PATH"
+          OUT="$RUNNER_TEMP/target-out"
+          cd ~/kernel
+          if [[ "$BUILD_MODULES" == "true" ]]; then
+            make $MAKEFLAGS_K O="$OUT" -j"$(nproc)" Image modules 2>&1 | tee "$GITHUB_WORKSPACE/target-build.log"
+          else
+            make $MAKEFLAGS_K O="$OUT" -j"$(nproc)" Image 2>&1 | tee "$GITHUB_WORKSPACE/target-build.log"
+          fi
+
+      - name: Export Image.el1 and package artifacts
+        env:
+          BUILD_MODULES: ${{ inputs.build_modules }}
+        run: |
+          export PATH="$HOME/clang/bin:$PATH"
+          OUT="$RUNNER_TEMP/target-out"
+          mkdir -p dist
+
+          cp "$OUT/arch/arm64/boot/Image" dist/Image
+          python3 scripts/prepare-image.py "$OUT/vmlinux" dist/Image.el1
+          cp "$OUT/System.map" dist/System.map
+          cp "$OUT/.config" dist/config
+          cp kernel.release dist/kernel.release
+          if [[ -f "$OUT/Module.symvers" ]]; then
+            cp "$OUT/Module.symvers" dist/Module.symvers
+          fi
+
+          if [[ "$BUILD_MODULES" == "true" ]]; then
+            mkdir -p dist/modules
+            find "$OUT" -name '*.ko' -exec cp --parents {} dist/modules/ \;
+            # Flatten copy for convenience
+            mkdir -p dist/ko-flat
+            find "$OUT" -name '*.ko' -exec cp {} dist/ko-flat/ \;
+          fi
+
+          (cd dist && sha256sum Image Image.el1 config kernel.release | tee SHA256SUMS)
+
+      - name: Upload VA48 target kernel artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: q3-va48-target-${{ github.run_id }}
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            source-revision.txt
+            kernel-makefile-version.txt
+            clang-version.txt
+            va48-check.txt
+            kernel.release
+            target-build.log
+            dist/

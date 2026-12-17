@@ -1,4 +1,4 @@
-name: Build and Inspect Quest EL1 Module (Q3 / Q3S)
+name: Build and Inspect Quest EL1 Module (Auto Firmware ABI)
 
 on:
   workflow_dispatch:
@@ -12,15 +12,23 @@ on:
           - q3
           - q3s
       firmware_url:
-        description: Optional HTTPS URL to a full Android OTA ZIP (verify ABI before building)
+        description: Optional HTTPS URL to a full Android OTA ZIP (extracts version/config/symvers automatically)
         required: false
         type: string
       sha256:
         description: Expected OTA SHA-256 (recommended when firmware_url is set)
         required: false
         type: string
-      stock_sha:
-        description: Optional kernel source commit override (leave empty for known candidate)
+      kallsyms_url:
+        description: Optional HTTPS URL to kallsyms.txt (used only if firmware version has no checked-in profile)
+        required: false
+        type: string
+      stock_repo:
+        description: Optional kernel source repo override (leave empty for auto-select)
+        required: false
+        type: string
+      stock_ref:
+        description: Optional kernel source commit/branch override (leave empty for auto-select)
         required: false
         type: string
 
@@ -28,7 +36,6 @@ permissions:
   contents: read
 
 env:
-  STOCK_REPO: https://github.com/facebookincubator/oculus-linux-kernel
   CLANG_REV: clang-r450784e
   CLANG_REF: refs/heads/android14-release
   MAKEFLAGS_K: ARCH=arm64 LLVM=1 LLVM_IAS=1 REAL_CC=clang CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=
@@ -41,118 +48,195 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Step 1: Optional OTA inspection (skipped when firmware_url is empty)
-      - name: Inspect firmware against the selected device profile
-        id: inspection
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio \
+            ripgrep python3 python3-pip gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      # Step 1: Extract OTA or select checked-in profile
+      - name: Resolve firmware version and extract ABI profile
+        id: profile
         env:
           DEVICE: ${{ inputs.device }}
           FIRMWARE_URL: ${{ inputs.firmware_url }}
           FIRMWARE_SHA256: ${{ inputs.sha256 }}
-          INSPECT_DIR: ${{ runner.temp }}/quest-firmware-inspect
+          KALLSYMS_URL: ${{ inputs.kallsyms_url }}
+          STOCK_REPO_OVERRIDE: ${{ inputs.stock_repo }}
+          STOCK_REF_OVERRIDE: ${{ inputs.stock_ref }}
+          WORK_DIR: ${{ runner.temp }}/quest-firmware-work
         run: |
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR/profile"
+
+          use_q3_script="false"
           if [[ -z "$FIRMWARE_URL" ]]; then
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-            echo "No firmware_url provided; building directly from checked-in ABI profile for: $DEVICE" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            if [[ "$DEVICE" == "q3" ]]; then
+              source device/q3-52433670017700520/device-profile.sh
+              kernel_release="$STOCK_RELEASE"
+              cp device/q3-52433670017700520/stock.config "$WORK_DIR/profile/stock.config"
+              cp device/q3-52433670017700520/stock.symvers "$WORK_DIR/profile/stock.symvers"
+              use_q3_script="true"
+            else
+              kernel_release="5.10.240-g9cb2f620a9a8"
+              cp device/stock-5.10.240-g9cb2f620a9a8.config "$WORK_DIR/profile/stock.config"
+              cp device/stock-5.10.240-g9cb2f620a9a8.symvers "$WORK_DIR/profile/stock.symvers"
+            fi
+            echo "No firmware_url provided; using checked-in ABI profile: $kernel_release" >> "$GITHUB_STEP_SUMMARY"
+          else
+            # 1) Download OTA ZIP and verify optional SHA-256
+            mkdir -p "$WORK_DIR/ota"
+            echo "Downloading OTA from $FIRMWARE_URL ..."
+            curl -fL --retry 3 -o "$WORK_DIR/ota/firmware.zip" "$FIRMWARE_URL"
+            actual_sha=$(sha256sum "$WORK_DIR/ota/firmware.zip" | awk '{print $1}')
+            echo "firmware_sha256=$actual_sha" | tee -a "$WORK_DIR/info.txt"
+            if [[ -n "$FIRMWARE_SHA256" && "${actual_sha,,}" != "${FIRMWARE_SHA256,,}" ]]; then
+              echo "OTA SHA-256 mismatch: expected $FIRMWARE_SHA256, got $actual_sha" >&2
+              exit 1
+            fi
+
+            # 2) Check OTA metadata matches selected device
+            python3 - "$WORK_DIR/ota/firmware.zip" "$DEVICE" "$WORK_DIR/ota-metadata.txt" <<'PY'
+          import sys, zipfile
+          ota_path, device, out_meta = sys.argv[1:4]
+          expected = {"q3": "eureka", "q3s": "panther"}[device]
+          with zipfile.ZipFile(ota_path) as zf:
+              meta = zf.read("META-INF/com/android/metadata").decode("utf-8")
+          open(out_meta, "w", encoding="utf-8").write(meta)
+          vals = dict(line.split("=", 1) for line in meta.splitlines() if "=" in line)
+          actual = vals.get("pre-device", "")
+          if actual != expected:
+              sys.exit(f"Selected {device} (expected {expected}), but OTA pre-device is {actual!r}")
+          print(f"OTA device OK: {actual}, build: {vals.get('post-build-incremental', '')}")
+          PY
+
+            # 3) Extract boot.img and raw arm64 Image, read exact kernel_release
+            python3 -B scripts/extract-stock-ota.py "$WORK_DIR/ota/firmware.zip" \
+              --out "$WORK_DIR/extracted" --partitions boot
+            kernel_release=$(python3 - "$WORK_DIR/extracted/boot.img" "$WORK_DIR/extracted/Image" <<'PY'
+          import re, struct, sys
+          boot = open(sys.argv[1], "rb").read()
+          if boot[:8] != b"ANDROID!":
+              sys.exit("extracted boot.img has no ANDROID! header")
+          ksize = struct.unpack_from("<I", boot, 8)[0]
+          hver = struct.unpack_from("<I", boot, 40)[0]
+          if hver < 3 or ksize <= 0 or 4096 + ksize > len(boot):
+              sys.exit("unsupported or malformed boot.img header")
+          image = boot[4096:4096 + ksize]
+          open(sys.argv[2], "wb").write(image)
+          matches = {m.decode("ascii") for m in re.findall(rb"Linux version ([0-9][^\x00 ]{0,127}) ", image)}
+          if len(matches) != 1:
+              sys.exit(f"could not uniquely identify kernel release: {matches}")
+          print(matches.pop())
+          PY
+            )
+            echo "Detected OTA kernel release: $kernel_release"
+
+            # 4) Use checked-in profile if it matches, otherwise auto-extract via prepare-stock-profile.py
+            if [[ "$DEVICE" == "q3" && "$kernel_release" == "5.10.246-g6a992f155fc1" ]]; then
+              cp device/q3-52433670017700520/stock.config "$WORK_DIR/profile/stock.config"
+              cp device/q3-52433670017700520/stock.symvers "$WORK_DIR/profile/stock.symvers"
+              use_q3_script="true"
+              echo "Matched checked-in Q3 ABI profile: $kernel_release" >> "$GITHUB_STEP_SUMMARY"
+            elif [[ "$DEVICE" == "q3s" && "$kernel_release" == "5.10.240-g9cb2f620a9a8" ]]; then
+              cp device/stock-5.10.240-g9cb2f620a9a8.config "$WORK_DIR/profile/stock.config"
+              cp device/stock-5.10.240-g9cb2f620a9a8.symvers "$WORK_DIR/profile/stock.symvers"
+              echo "Matched checked-in Q3S ABI profile: $kernel_release" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "New firmware version detected ($kernel_release); recovering stock.config and stock.symvers..."
+              if [[ -n "$KALLSYMS_URL" ]]; then
+                curl -fL --retry 3 -o "$WORK_DIR/extracted/kallsyms.txt" "$KALLSYMS_URL"
+              else
+                python3 -m pip install --quiet git+https://github.com/marin-m/vmlinux-to-elf.git
+                python3 - "$WORK_DIR/extracted/Image" "$WORK_DIR/extracted/kallsyms.txt" <<'PY'
+          import sys
+          from vmlinux_to_elf.kallsyms_finder import KallsymsFinder
+          raw = open(sys.argv[1], "rb").read()
+          kf = KallsymsFinder(raw, None)
+          with open(sys.argv[2], "w", encoding="ascii") as out:
+              for sym in kf.symbols:
+                  out.write(f"{sym.virtual_address:016x} {sym.symbol_type.decode('ascii')} {sym.name}\n")
+          print(f"Recovered {len(kf.symbols)} symbols offline")
+          PY
+              fi
+              python3 -B scripts/prepare-stock-profile.py \
+                --boot "$WORK_DIR/extracted/boot.img" \
+                --kallsyms "$WORK_DIR/extracted/kallsyms.txt" \
+                --out "$WORK_DIR/extracted-profile"
+              cp "$WORK_DIR/extracted-profile/stock.config" "$WORK_DIR/profile/stock.config"
+              cp "$WORK_DIR/extracted-profile/stock.symvers" "$WORK_DIR/profile/stock.symvers"
+              cp "$WORK_DIR/extracted-profile/abi.json" "$WORK_DIR/profile/abi.json"
+              echo "Auto-extracted ABI profile for new firmware kernel: $kernel_release" >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
 
-          args=(--device "$DEVICE" --firmware "$FIRMWARE_URL" --workdir "$INSPECT_DIR")
-          if [[ -n "$FIRMWARE_SHA256" ]]; then
-            args+=(--sha256 "$FIRMWARE_SHA256")
-          fi
-          python3 -B scripts/inspect-firmware.py "${args[@]}"
-
-          report="${INSPECT_DIR}/firmware-report.json"
-          if [[ ! -f "$report" ]]; then
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-            echo "Firmware inspection did not produce a report." >> "$GITHUB_STEP_SUMMARY"
+          # 5) Parse SUBLEVEL and LOCALVERSION from kernel_release (e.g. 5.10.252-gXXXX)
+          if [[ ! "$kernel_release" =~ ^5\.10\.([0-9]+)(.*)$ ]]; then
+            echo "Unexpected kernel release format (expected 5.10.x*): $kernel_release" >&2
             exit 1
           fi
+          expected_sublevel="${BASH_REMATCH[1]}"
+          localversion="${BASH_REMATCH[2]}"
 
-          python3 - "$report" >> "$GITHUB_OUTPUT" <<'PY'
-          import json, sys
-          data = json.load(open(sys.argv[1], encoding="utf-8"))
-          print(f"should_build={str(bool(data.get('supported', False))).lower()}")
-          print(f"result={data.get('result', '')}")
-          print(f"kernel_release={data.get('kernel_release', '')}")
-          print(f"ota_build={data.get('ota_build', '')}")
-          PY
-
-          python3 - "$report" >> "$GITHUB_STEP_SUMMARY" <<'PY'
-          import json, sys
-          report = json.load(open(sys.argv[1], encoding="utf-8"))
-          print('# Firmware inspection')
-          print()
-          for key in ('selected_device', 'ota_device', 'ota_build', 'firmware_sha256',
-                      'kernel_release', 'known_profile_release', 'supported', 'result', 'error'):
-              if key in report:
-                  print(f'- **{key}:** {report[key]}')
-          PY
-
-      # Step 2: Select Q3 or Q3S profile parameters
-      - name: Resolve device build profile
-        id: profile
-        if: success() && steps.inspection.outputs.should_build == 'true'
-        env:
-          DEVICE: ${{ inputs.device }}
-          STOCK_SHA_OVERRIDE: ${{ inputs.stock_sha }}
-        run: |
-          if [[ "$DEVICE" == "q3" ]]; then
-            source device/q3-52433670017700520/device-profile.sh
-            stock_sha="${STOCK_SHA_OVERRIDE:-e4fa3d36dd19b3c1d25ae8a6a7584618c0b71cc1}"
-            expected_sublevel="246"
-            device_config="device/q3-52433670017700520/stock.config"
-            device_symvers="device/q3-52433670017700520/stock.symvers"
-            localversion="-g6a992f155fc1"
-          elif [[ "$DEVICE" == "q3s" ]]; then
-            STOCK_RELEASE="5.10.240-g9cb2f620a9a8"
-            stock_sha="${STOCK_SHA_OVERRIDE:-729ec6c4b2086454e0157cbc810f5a460789cc67}"
-            expected_sublevel="240"
-            device_config="device/stock-5.10.240-g9cb2f620a9a8.config"
-            device_symvers="device/stock-5.10.240-g9cb2f620a9a8.symvers"
-            localversion="-g9cb2f620a9a8"
+          # 6) Auto-select matching kernel repository and ref (overridable via inputs)
+          if [[ -n "$STOCK_REPO_OVERRIDE" ]]; then
+            stock_repo="$STOCK_REPO_OVERRIDE"
+          elif [[ "$DEVICE" == "q3" && "$expected_sublevel" == "252" ]]; then
+            stock_repo="https://github.com/WCNMSSB/oculus-linux-kernel"
           else
-            echo "Unsupported device: $DEVICE" >&2
+            stock_repo="https://github.com/facebookincubator/oculus-linux-kernel"
+          fi
+
+          if [[ -n "$STOCK_REF_OVERRIDE" ]]; then
+            stock_ref="$STOCK_REF_OVERRIDE"
+          elif [[ "$DEVICE" == "q3" && "$kernel_release" == "5.10.246-g6a992f155fc1" ]]; then
+            stock_ref="e4fa3d36dd19b3c1d25ae8a6a7584618c0b71cc1"
+          elif [[ "$DEVICE" == "q3s" && "$kernel_release" == "5.10.240-g9cb2f620a9a8" ]]; then
+            stock_ref="729ec6c4b2086454e0157cbc810f5a460789cc67"
+          elif [[ "$DEVICE" == "q3" && "$expected_sublevel" == "252" ]]; then
+            stock_ref="WCNMSSBKernel-Quest3"
+          else
+            echo "No default kernel source ref for $DEVICE $kernel_release; please supply stock_repo and stock_ref." >&2
             exit 1
           fi
 
           {
-            echo "stock_sha=$stock_sha"
+            echo "device_release=$kernel_release"
             echo "expected_sublevel=$expected_sublevel"
-            echo "device_release=$STOCK_RELEASE"
-            echo "device_config=$device_config"
-            echo "device_symvers=$device_symvers"
             echo "localversion=$localversion"
+            echo "stock_repo=$stock_repo"
+            echo "stock_ref=$stock_ref"
+            echo "use_q3_script=$use_q3_script"
+            echo "device_config=$WORK_DIR/profile/stock.config"
+            echo "device_symvers=$WORK_DIR/profile/stock.symvers"
           } >> "$GITHUB_OUTPUT"
 
-      # Step 3: Install host build dependencies (includes ripgrep required by build-module.sh)
-      - name: Install build dependencies
-        if: success() && steps.inspection.outputs.should_build == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev cpio \
-            ripgrep python3 gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          {
+            echo "- **kernel_release:** $kernel_release"
+            echo "- **stock_repo:** $stock_repo"
+            echo "- **stock_ref:** $stock_ref"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cache stock kernel tree and Android clang
         id: cache
-        if: success() && steps.inspection.outputs.should_build == 'true'
         uses: actions/cache@v4
         with:
           path: |
             ~/stock
             ~/clang
-          key: quest-${{ inputs.device }}-${{ steps.profile.outputs.stock_sha }}-${{ env.CLANG_REV }}-v1
+          key: quest-${{ inputs.device }}-${{ steps.profile.outputs.expected_sublevel }}-${{ steps.profile.outputs.stock_ref }}-${{ env.CLANG_REV }}-v1
 
       - name: Fetch stock kernel source and Android clang
-        if: success() && steps.inspection.outputs.should_build == 'true' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true'
         env:
-          STOCK_SHA: ${{ steps.profile.outputs.stock_sha }}
+          STOCK_REPO: ${{ steps.profile.outputs.stock_repo }}
+          STOCK_REF: ${{ steps.profile.outputs.stock_ref }}
           EXPECTED_SUBLEVEL: ${{ steps.profile.outputs.expected_sublevel }}
         run: |
           mkdir -p ~/stock
           git -C ~/stock init -q
           git -C ~/stock remote add origin "$STOCK_REPO" 2>/dev/null || true
-          git -C ~/stock fetch -q --depth 1 origin "$STOCK_SHA"
+          git -C ~/stock fetch -q --depth 1 origin "$STOCK_REF"
           git -C ~/stock checkout -q --detach FETCH_HEAD
           git -C ~/stock log -1 --format='%H %s' | tee source-revision.txt
           grep -qx "SUBLEVEL = ${EXPECTED_SUBLEVEL}" ~/stock/Makefile || {
@@ -166,9 +250,8 @@ jobs:
           tar -xzf "$RUNNER_TEMP/clang.tgz" -C ~/clang
           rm -f "$RUNNER_TEMP/clang.tgz"
 
-      # Step 4: Configure, diff-check, and prepare stock kernel output tree
+      # Step 2: Configure, diff-check, and prepare stock kernel output tree
       - name: Configure and prepare stock kernel output
-        if: success() && steps.inspection.outputs.should_build == 'true'
         env:
           DEVICE_RELEASE: ${{ steps.profile.outputs.device_release }}
           DEVICE_CONFIG: ${{ steps.profile.outputs.device_config }}
@@ -183,13 +266,13 @@ jobs:
           mkdir -p "$KERNEL_OUT"
 
           cd ~/stock
-          cp "$GITHUB_WORKSPACE/$DEVICE_CONFIG" "$KERNEL_OUT/.config"
+          cp "$DEVICE_CONFIG" "$KERNEL_OUT/.config"
           scripts/config --file "$KERNEL_OUT/.config" \
             --set-str LOCALVERSION "$LOCALVERSION_STR" \
             -d LOCALVERSION_AUTO -d DEBUG_INFO_BTF -d DEBUG_INFO
           make -s $MAKEFLAGS_K O="$KERNEL_OUT" olddefconfig
 
-          python3 - "$GITHUB_WORKSPACE/$DEVICE_CONFIG" "$KERNEL_OUT/.config" "$GITHUB_WORKSPACE/config-diff.txt" <<'PY'
+          python3 - "$DEVICE_CONFIG" "$KERNEL_OUT/.config" "$GITHUB_WORKSPACE/config-diff.txt" <<'PY'
           import re, sys
           def read(path):
               values = {}
@@ -224,13 +307,12 @@ jobs:
           grep -qx 'CONFIG_MODULES=y' "$KERNEL_OUT/.config"
 
           make -s $MAKEFLAGS_K O="$KERNEL_OUT" -j"$(nproc)" modules_prepare
-          cp "$GITHUB_WORKSPACE/$DEVICE_SYMVERS" "$KERNEL_OUT/Module.symvers"
+          cp "$DEVICE_SYMVERS" "$KERNEL_OUT/Module.symvers"
 
-      # Step 5: Build quest_el1_kexec.ko and verify full ABI (vermagic + CRCs)
+      # Step 3: Build quest_el1_kexec.ko and verify full ABI (vermagic + CRCs)
       - name: Build and verify quest_el1_kexec.ko
-        if: success() && steps.inspection.outputs.should_build == 'true'
         env:
-          DEVICE: ${{ inputs.device }}
+          USE_Q3_SCRIPT: ${{ steps.profile.outputs.use_q3_script }}
           DEVICE_RELEASE: ${{ steps.profile.outputs.device_release }}
           DEVICE_SYMVERS: ${{ steps.profile.outputs.device_symvers }}
         run: |
@@ -240,7 +322,7 @@ jobs:
           rm -rf "$MODULE_OUT" dist
           mkdir -p dist
 
-          if [[ "$DEVICE" == "q3" ]]; then
+          if [[ "$USE_Q3_SCRIPT" == "true" ]]; then
             QUEST_EL1_JOBS=$(nproc) bash scripts/build-q3-module.sh \
               "$KERNEL_OUT" "$MODULE_OUT" 2>&1 | tee module-build.log
             BUILT_KO="$MODULE_OUT/kernel/quest_el1_kexec.ko"
@@ -257,8 +339,8 @@ jobs:
           llvm-objdump -h dist/quest_el1_kexec.ko | tee module-sections.txt
           (cd dist && sha256sum quest_el1_kexec.ko | tee quest_el1_kexec.ko.sha256)
 
-      # Step 6: Upload inspection report and built module artifacts
-      - name: Upload inspection report and module
+      # Step 4: Upload extracted ABI profile, built module, and logs
+      - name: Upload built module and extracted profile
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -266,8 +348,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
           path: |
-            ${{ runner.temp }}/quest-firmware-inspect/firmware-report.json
-            ${{ runner.temp }}/quest-firmware-inspect/ota-metadata.txt
+            ${{ runner.temp }}/quest-firmware-work/ota-metadata.txt
+            ${{ runner.temp }}/quest-firmware-work/profile/
             source-revision.txt
             clang-version.txt
             config-diff.txt

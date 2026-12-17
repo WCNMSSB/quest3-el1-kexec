@@ -1,0 +1,141 @@
+name: Quest 3 stock-ABI module build
+
+# Manual experiment for the OTA-extracted Quest 3 firmware profile. The public
+# source revision is a candidate, not claimed to be the exact private build.
+# Build only proceeds when its normalized config and release match the device.
+on:
+  workflow_dispatch:
+    inputs:
+      stock_sha:
+        description: "Public Quest 3 kernel source commit (default: known 5.10.246 candidate)"
+        required: true
+        default: e4fa3d36dd19b3c1d25ae8a6a7584618c0b71cc1
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  STOCK_REPO: https://github.com/facebookincubator/oculus-linux-kernel
+  CLANG_REV: clang-r450784e
+  CLANG_REF: refs/heads/android14-release
+  DEVICE_RELEASE: 5.10.246-g6a992f155fc1
+  DEVICE_CONFIG: device/q3-52433670017700520/stock.config
+  DEVICE_SYMVERS: device/q3-52433670017700520/stock.symvers
+  MAKEFLAGS_K: ARCH=arm64 LLVM=1 LLVM_IAS=1 REAL_CC=clang CROSS_COMPILE=aarch64-linux-gnu-
+
+jobs:
+  module:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev python3 \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Cache Android clang
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/clang
+          key: q3-clang-${{ env.CLANG_REV }}-v1
+
+      - name: Fetch candidate Quest 3 kernel source
+        env:
+          STOCK_SHA: ${{ inputs.stock_sha }}
+        run: |
+          mkdir -p ~/stock
+          git -C ~/stock init -q
+          git -C ~/stock remote add origin "$STOCK_REPO" 2>/dev/null || true
+          git -C ~/stock fetch -q --depth 1 origin "$STOCK_SHA"
+          git -C ~/stock checkout -q --detach FETCH_HEAD
+          git -C ~/stock log -1 --format='%H %s' | tee source-revision.txt
+          grep -qx 'SUBLEVEL = 246' ~/stock/Makefile || {
+            echo 'Candidate source is not Linux 5.10.246' >&2; exit 1;
+          }
+
+      - name: Fetch Android clang r450784e
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/clang
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/clang.tgz" \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$CLANG_REF/$CLANG_REV.tar.gz"
+          tar -xzf "$RUNNER_TEMP/clang.tgz" -C ~/clang
+
+      - name: Verify compiler and configure exact device config
+        run: |
+          export PATH="$HOME/clang/bin:$PATH"
+          clang --version | tee clang-version.txt
+          cd ~/stock
+          mkdir -p out
+          cp "$GITHUB_WORKSPACE/$DEVICE_CONFIG" out/.config
+          scripts/config --file out/.config --set-str LOCALVERSION "-g6a992f155fc1" \
+            -d LOCALVERSION_AUTO -d DEBUG_INFO_BTF -d DEBUG_INFO
+          make -s $MAKEFLAGS_K O=out olddefconfig
+          python3 - "$GITHUB_WORKSPACE/$DEVICE_CONFIG" out/.config config-diff.txt <<'PY'
+          import re, sys
+          def read(path):
+              values = {}
+              for line in open(path):
+                  match = re.match(r'(CONFIG_\w+)=(.*)|# (CONFIG_\w+) is not set', line)
+                  if match:
+                      values[match[1] or match[3]] = match[2] if match[1] else 'n'
+              return values
+          device, built = map(read, sys.argv[1:3])
+          allowed = re.compile(r'CONFIG_(LOCALVERSION|LOCALVERSION_AUTO|CC_VERSION_TEXT|DEBUG_INFO\w*|PAHOLE_HAS\w*|CC_CAN_LINK\w*)')
+          changes = [(key, device.get(key, 'n'), built.get(key, 'n'))
+                     for key in sorted(device.keys() | built.keys())
+                     if device.get(key, 'n') != built.get(key, 'n')]
+          with open(sys.argv[3], 'w') as report:
+              for key, old, new in changes:
+                  report.write(f'{key}: device={old} source={new}\n')
+          print('configuration differences:', len(changes))
+          for key, old, new in changes:
+              print(f'  {key}: device={old} source={new}')
+          unexpected = [key for key, _, _ in changes if not allowed.fullmatch(key)]
+          if unexpected:
+              sys.exit('Source/config mismatch; refusing to build ABI module: ' + ', '.join(unexpected))
+          PY
+          release=$(make -s $MAKEFLAGS_K O=out kernelrelease)
+          echo "kernel.release=$release"
+          test "$release" = "$DEVICE_RELEASE" || {
+            echo "Expected $DEVICE_RELEASE, got $release" >&2; exit 1;
+          }
+          grep -qx 'CONFIG_MODVERSIONS=y' out/.config
+          grep -qx 'CONFIG_MODULES=y' out/.config
+          make -s $MAKEFLAGS_K O=out -j"$(nproc)" modules_prepare
+          cp "$GITHUB_WORKSPACE/$DEVICE_SYMVERS" out/Module.symvers
+
+      - name: Build and verify Q3 module ABI
+        run: |
+          export PATH="$HOME/clang/bin:$PATH"
+          mkdir -p "$RUNNER_TEMP/q3-build"
+          QUEST_EL1_JOBS=$(nproc) bash scripts/build-q3-module.sh \
+            ~/stock/out "$RUNNER_TEMP/q3-build/module" 2>&1 | tee module-build.log
+          mkdir -p dist
+          cp "$RUNNER_TEMP/q3-build/module/kernel/quest_el1_kexec.ko" dist/
+          llvm-objdump -h dist/quest_el1_kexec.ko | tee module-sections.txt
+          (cd dist && sha256sum quest_el1_kexec.ko | tee quest_el1_kexec.ko.sha256)
+          python3 scripts/check-module-abi.py --symvers "$DEVICE_SYMVERS" \
+            --vermagic "$DEVICE_RELEASE SMP preempt mod_unload modversions aarch64" \
+            dist/quest_el1_kexec.ko
+
+      - name: Upload build evidence (including failed attempts)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: q3-52433670017700520-${{ inputs.stock_sha }}
+          if-no-files-found: warn
+          path: |
+            source-revision.txt
+            clang-version.txt
+            config-diff.txt
+            module-build.log
+            module-sections.txt
+            dist/
+            ${{ runner.temp }}/q3-build/module/kernel/*.o
+            ${{ runner.temp }}/q3-build/module/kernel/*.ko

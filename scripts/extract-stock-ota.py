@@ -117,7 +117,10 @@ def extract(ota, out, partitions):
                         image.write(data[pos:pos + count])
                         pos += count
                 image.seek(0)
-                digest = hashlib.file_digest(image, "sha256").hexdigest()
+                hasher = hashlib.sha256()
+                for chunk in iter(lambda: image.read(1 << 20), b""):
+                    hasher.update(chunk)
+                digest = hasher.hexdigest()
             if not expected or digest != expected.hex():
                 partial.unlink()
                 raise ValueError("partition hash mismatch: " + name)

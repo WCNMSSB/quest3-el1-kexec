@@ -77,8 +77,10 @@ python -B scripts/inspect-firmware.py --device q3 \
     --sha256 <64位SHA256> --workdir ../q3-adaptation-work/inspect-run
 ```
 
-把 `q3` 换为 `q3s` 可检查 Quest 3S。脚本只报告是否匹配已知 ABI 档案，**不构建或打包 `.ko`**；
-未知固件版本会 fail closed。支持 Android full OTA，不支持增量 OTA。
+把 `q3` 换为 `q3s` 可检查 Quest 3S。也可以在 GitHub Actions 页面手动运行
+**Inspect Quest firmware ABI**，选择机型并填写 OTA URL 和可选 SHA-256；Action 会显示摘要，
+只上传识别报告和 OTA 元数据，不上传固件本体。脚本只报告是否匹配已知 ABI 档案，
+**不构建或打包 `.ko`**；未知固件版本会 fail closed。支持 Android full OTA，不支持增量 OTA。
 
 ## GitHub Actions 构建
 

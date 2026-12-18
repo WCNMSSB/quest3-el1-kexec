@@ -1,0 +1,42 @@
+name: Build R73 Observer Init (USB ACM + misc RO Guard)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  observer:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu file cpio gzip
+
+      - name: Compile static android-init-r73-acm
+        run: |
+          mkdir -p dist
+          aarch64-linux-gnu-gcc -O2 -static \
+            -Ilab/r73/observer \
+            lab/r73/observer/android-init-r73-acm.c \
+            -o dist/android-init-r73-acm
+          file dist/android-init-r73-acm
+          sha256sum dist/android-init-r73-acm | tee dist/android-init-r73-acm.sha256
+
+      - name: Pack observer-initramfs.cpio.gz
+        run: |
+          scripts/build-initramfs.sh dist/android-init-r73-acm dist/observer-initramfs.cpio.gz
+          sha256sum dist/observer-initramfs.cpio.gz | tee -a dist/observer-initramfs.sha256
+
+      - name: Upload observer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: r73-observer-aarch64-${{ github.run_id }}
+          retention-days: 14
+          path: dist/

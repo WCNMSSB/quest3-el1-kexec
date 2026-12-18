@@ -3,15 +3,24 @@ name: Build Quest 3 VA48 Target Kernel (Image.el1)
 on:
   workflow_dispatch:
     inputs:
-      kernel_repo:
-        description: Target kernel repository URL
+      target_preset:
+        description: Choose target kernel source preset
         required: true
-        default: https://github.com/WCNMSSB/oculus-linux-kernel
+        type: choice
+        default: r73_handoff
+        options:
+          - r73_handoff
+          - wcnmssb_q3
+          - custom
+      kernel_repo:
+        description: Custom repo URL (used when target_preset=custom)
+        required: false
+        default: https://github.com/H2Omeow/oculus-linux-kernel
         type: string
       kernel_ref:
-        description: Branch, tag, or commit SHA
-        required: true
-        default: WCNMSSBKernel-Quest3
+        description: Custom branch/tag/SHA (used when target_preset=custom)
+        required: false
+        default: handoff/r73
         type: string
       base_config:
         description: Base stock config path inside this repo
@@ -50,6 +59,41 @@ jobs:
       - name: Checkout loader repository (for base config and prepare-image.py)
         uses: actions/checkout@v4
 
+      - name: Resolve target preset
+        id: preset
+        env:
+          PRESET: ${{ inputs.target_preset }}
+          CUSTOM_REPO: ${{ inputs.kernel_repo }}
+          CUSTOM_REF: ${{ inputs.kernel_ref }}
+        run: |
+          case "$PRESET" in
+            r73_handoff)
+              repo="https://github.com/H2Omeow/oculus-linux-kernel"
+              ref="handoff/r73"
+              enable_handoff="true"
+              ;;
+            wcnmssb_q3)
+              repo="https://github.com/WCNMSSB/oculus-linux-kernel"
+              ref="WCNMSSBKernel-Quest3"
+              enable_handoff="false"
+              ;;
+            custom)
+              repo="$CUSTOM_REPO"
+              ref="$CUSTOM_REF"
+              enable_handoff="auto"
+              ;;
+            *)
+              echo "Unknown preset: $PRESET" >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo "repo=$repo"
+            echo "ref=$ref"
+            echo "enable_handoff=$enable_handoff"
+          } >> "$GITHUB_OUTPUT"
+          echo "Selected preset=$PRESET -> $repo @ $ref" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -75,8 +119,8 @@ jobs:
 
       - name: Fetch target kernel source
         env:
-          KERNEL_REPO: ${{ inputs.kernel_repo }}
-          KERNEL_REF: ${{ inputs.kernel_ref }}
+          KERNEL_REPO: ${{ steps.preset.outputs.repo }}
+          KERNEL_REF: ${{ steps.preset.outputs.ref }}
         run: |
           mkdir -p ~/kernel
           git -C ~/kernel init -q
@@ -86,11 +130,12 @@ jobs:
           git -C ~/kernel log -1 --format='%H %s' | tee source-revision.txt
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' ~/kernel/Makefile | tee kernel-makefile-version.txt
 
-      - name: Configure kernel with VA48 fragment
+      - name: Configure kernel with VA48 (+ handoff) fragment
         env:
           BASE_CONFIG: ${{ inputs.base_config }}
           LOCALVERSION_STR: ${{ inputs.localversion }}
           ENABLE_GPU_VA48: ${{ inputs.enable_gpu_va48 }}
+          ENABLE_HANDOFF: ${{ steps.preset.outputs.enable_handoff }}
         run: |
           export PATH="$HOME/clang/bin:$PATH"
           clang --version | tee clang-version.txt
@@ -125,13 +170,25 @@ jobs:
           EOF
           fi
 
+          # Auto-enable handoff & useful features when supported by the kernel tree
+          if [[ "$ENABLE_HANDOFF" == "true" || "$ENABLE_HANDOFF" == "auto" ]]; then
+            if grep -q 'config QUEST_HANDOFF' ~/kernel/drivers/misc/Kconfig 2>/dev/null; then
+              echo 'CONFIG_QUEST_HANDOFF=y' >> "$RUNNER_TEMP/va48.fragment"
+            fi
+            cat >> "$RUNNER_TEMP/va48.fragment" <<'EOF'
+          CONFIG_QCOM_RPMH=y
+          CONFIG_QCOM_COMMAND_DB=y
+          CONFIG_CFI_PERMISSIVE=y
+          EOF
+          fi
+
           cd ~/kernel
           cp "$GITHUB_WORKSPACE/$BASE_CONFIG" "$OUT/.config"
           scripts/kconfig/merge_config.sh -m -O "$OUT" "$OUT/.config" "$RUNNER_TEMP/va48.fragment"
           make -s $MAKEFLAGS_K O="$OUT" olddefconfig
 
-          echo "== Effective VA48 configuration ==" | tee "$GITHUB_WORKSPACE/va48-check.txt"
-          grep -E '^CONFIG_(ARM64_VA_BITS|ARM64_KERNEL_VA_BITS|PGTABLE_LEVELS|ARM64_VA_BITS_48|QCOM_KGSL|QCOM_KGSL_GPU_VA48|LOCALVERSION|LTO_CLANG_THIN|MODULES|MODVERSIONS)=' "$OUT/.config" | tee -a "$GITHUB_WORKSPACE/va48-check.txt" || true
+          echo "== Effective VA48 / Handoff configuration ==" | tee "$GITHUB_WORKSPACE/va48-check.txt"
+          grep -E '^CONFIG_(ARM64_VA_BITS|ARM64_KERNEL_VA_BITS|PGTABLE_LEVELS|ARM64_VA_BITS_48|QCOM_KGSL|QCOM_KGSL_GPU_VA48|QUEST_HANDOFF|QCOM_RPMH|QCOM_COMMAND_DB|LOCALVERSION|LTO_CLANG_THIN|MODULES|MODVERSIONS)=' "$OUT/.config" | tee -a "$GITHUB_WORKSPACE/va48-check.txt" || true
 
           grep -qx 'CONFIG_ARM64_VA_BITS=48' "$OUT/.config" || {
             echo "ERROR: CONFIG_ARM64_VA_BITS=48 did not stick after olddefconfig!" >&2
@@ -178,7 +235,6 @@ jobs:
           if [[ "$BUILD_MODULES" == "true" ]]; then
             mkdir -p dist/modules
             find "$OUT" -name '*.ko' -exec cp --parents {} dist/modules/ \;
-            # Flatten copy for convenience
             mkdir -p dist/ko-flat
             find "$OUT" -name '*.ko' -exec cp {} dist/ko-flat/ \;
           fi
@@ -189,7 +245,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: q3-va48-target-${{ github.run_id }}
+          name: q3-va48-target-${{ inputs.target_preset }}-${{ github.run_id }}
           if-no-files-found: warn
           retention-days: 14
           path: |

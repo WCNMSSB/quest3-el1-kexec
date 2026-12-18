@@ -160,6 +160,7 @@ jobs:
           # CONFIG_DEBUG_INFO is not set
           # CONFIG_DEBUG_INFO_BTF is not set
           # CONFIG_LOCALVERSION_AUTO is not set
+          # CONFIG_NTSYNC is not set
           CONFIG_LOCALVERSION="$LOCALVERSION_STR"
           EOF
 
@@ -209,6 +210,7 @@ jobs:
           export PATH="$HOME/clang/bin:$PATH"
           OUT="$RUNNER_TEMP/target-out"
           cd ~/kernel
+          set -eo pipefail
           if [[ "$BUILD_MODULES" == "true" ]]; then
             make $MAKEFLAGS_K O="$OUT" -j"$(nproc)" Image modules 2>&1 | tee "$GITHUB_WORKSPACE/target-build.log"
           else
@@ -233,10 +235,12 @@ jobs:
           fi
 
           if [[ "$BUILD_MODULES" == "true" ]]; then
-            mkdir -p dist/modules
-            find "$OUT" -name '*.ko' -exec cp --parents {} dist/modules/ \;
-            mkdir -p dist/ko-flat
+            mkdir -p dist/modules dist/ko-flat
+            (cd "$OUT" && find . -name '*.ko' -exec cp --parents {} "$GITHUB_WORKSPACE/dist/modules/" \;)
             find "$OUT" -name '*.ko' -exec cp {} dist/ko-flat/ \;
+            ko_cnt=$(find dist/ko-flat -maxdepth 1 -name '*.ko' | wc -l)
+            echo "Packaged .ko modules: $ko_cnt" | tee dist/ko-count.txt
+            test "$ko_cnt" -gt 0
           fi
 
           (cd dist && sha256sum Image Image.el1 config kernel.release | tee SHA256SUMS)

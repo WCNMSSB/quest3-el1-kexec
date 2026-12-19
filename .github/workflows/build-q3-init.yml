@@ -24,7 +24,6 @@ jobs:
           #include <dirent.h>
           #include <errno.h>
           #include <fcntl.h>
-          #include <linux/fs.h>
           #include <signal.h>
           #include <stdarg.h>
           #include <stdio.h>
@@ -32,6 +31,12 @@ jobs:
           #include <string.h>
           #include <sys/ioctl.h>
           #include <sys/mount.h>
+          #ifndef BLKROSET
+          #define BLKROSET _IO(0x12, 93)
+          #endif
+          #ifndef BLKROGET
+          #define BLKROGET _IO(0x12, 94)
+          #endif
           #include <sys/stat.h>
           #include <sys/syscall.h>
           #include <sys/sysmacros.h>
@@ -113,7 +118,7 @@ jobs:
               char buf[24];
               memset(buf, 0, sizeof(buf));
               snprintf(buf, sizeof(buf), "%s", tag);
-              (void)pwrite(fd, buf, 16, 0x60);
+              { ssize_t _w = pwrite(fd, buf, 16, 0x60); (void)_w; }
               close(fd);
           }
 
@@ -244,8 +249,8 @@ jobs:
               (void)write_str("/config/usb_gadget/q3acm/configs/c.1/strings/0x409/configuration", "ACM");
               (void)write_str("/config/usb_gadget/q3acm/configs/c.1/MaxPower", "500");
               (void)mkdir("/config/usb_gadget/q3acm/functions/acm.gs0", 0755);
-              (void)symlink("/config/usb_gadget/q3acm/functions/acm.gs0",
-                            "/config/usb_gadget/q3acm/configs/c.1/acm.gs0");
+              { int _s = symlink("/config/usb_gadget/q3acm/functions/acm.gs0",
+                                 "/config/usb_gadget/q3acm/configs/c.1/acm.gs0"); (void)_s; }
 
               int rc = write_str("/config/usb_gadget/q3acm/UDC", udc);
               klog("<4>Q3INIT USB ACM bound to UDC=%s rc=%d\n", udc, rc);

@@ -161,6 +161,17 @@ jobs:
           # CONFIG_DEBUG_INFO_BTF is not set
           # CONFIG_LOCALVERSION_AUTO is not set
           # CONFIG_NTSYNC is not set
+          CONFIG_DEVTMPFS=y
+          CONFIG_DEVTMPFS_MOUNT=y
+          CONFIG_PSTORE=y
+          CONFIG_PSTORE_RAM=y
+          CONFIG_PSTORE_CONSOLE=y
+          CONFIG_PSTORE_PMSG=y
+          CONFIG_SPMI=y
+          CONFIG_SPMI_MSM_PMIC_ARB=y
+          CONFIG_REGMAP_SPMI=y
+          CONFIG_MFD_SPMI_PMIC=y
+          CONFIG_NVMEM_SPMI_SDAM=y
           CONFIG_LOCALVERSION="$LOCALVERSION_STR"
           EOF
 

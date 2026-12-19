@@ -13,8 +13,8 @@ on top of a pinned WCNMSSB commit, then built with
 The series was generated from `6252af3` ("…5314533.3710.520", SUBLEVEL 252) and
 `git am --3way` applies cleanly, with **zero conflicts**, on both:
 
-- `6252af3fa99bb3f7f2a73aaf96a68b0c4e2f0f1c` — tip, SUBLEVEL 252 (default).
-- `bcbad93` — "…5243367.4880.520", SUBLEVEL 246 (the device-matching build).
+- `bcbad93099abe941ec56a53d2bd6e1a66e951981` — "…5243367.4880.520", SUBLEVEL 246, the build the device actually runs (**workflow default**).
+- `6252af3fa99bb3f7f2a73aaf96a68b0c4e2f0f1c` — tip, SUBLEVEL 252.
 
 ## Series (8 commits)
 

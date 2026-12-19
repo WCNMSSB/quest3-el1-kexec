@@ -13,9 +13,9 @@ on:
         default: WCNMSSBKernel-Quest3
         type: string
       kernel_sha:
-        description: Exact WCNMSSB commit to reset to (blank = tip of kernel_ref). Series is validated against 6252af3 (252) and bcbad93 (246).
+        description: Exact WCNMSSB commit to reset to (blank = tip of kernel_ref). Default bcbad93 = the 246 build the device actually runs. Series also validated against 6252af3 (252 tip).
         required: false
-        default: 6252af3fa99bb3f7f2a73aaf96a68b0c4e2f0f1c
+        default: bcbad93099abe941ec56a53d2bd6e1a66e951981
         type: string
       base_config:
         description: Base stock config path inside this repo

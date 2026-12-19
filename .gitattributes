@@ -1,5 +1,9 @@
 # Android/Linux shell scripts must retain Unix line endings on Windows too.
 *.sh text eol=lf
+# git am on the Linux CI runner requires Unix line endings in the series.
+*.patch -text
+*.fragment text eol=lf
+.github/workflows/*.yml text eol=lf
 # These files have recorded byte-level SHA-256 checksums.
 /device/q3-52433670017700520/stock.config text eol=lf
 /device/q3-52433670017700520/stock.symvers text eol=lf

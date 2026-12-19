@@ -1,4 +1,4 @@
-name: Build Quest 3 Minimal PID1 Init (q3-init)
+name: Build Quest 3 Minimal PID1 Init v2 (q3-init)
 
 on:
   workflow_dispatch:
@@ -45,7 +45,8 @@ jobs:
           #include <unistd.h>
 
           static int g_kfd = -1;
-          static char g_sdam[384];
+          static char g_sdam5[384];
+          static char g_sdam1[384];
 
           static void nap_ms(int ms) {
               struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
@@ -58,8 +59,7 @@ jobs:
               va_start(ap, fmt);
               int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
               va_end(ap);
-              if (n <= 0) return;
-              if (g_kfd >= 0) {
+              if (n > 0 && g_kfd >= 0) {
                   (void)!write(g_kfd, buf, (size_t)n);
               }
           }
@@ -85,41 +85,50 @@ jobs:
               return w == (ssize_t)len ? 0 : (w < 0 ? -e : -EIO);
           }
 
-          static void find_sdam(void) {
-              if (g_sdam[0]) return;
+          static void find_sdams(void) {
               DIR *d = opendir("/sys/bus/nvmem/devices");
               if (!d) return;
               struct dirent *e;
-              char fallback[384] = "";
               while ((e = readdir(d)) != NULL) {
                   if (strncmp(e->d_name, "spmi_sdam", 9) != 0) continue;
-                  char uep[384], ue[1024];
+                  char uep[384], ue[1024], nvp[384];
                   snprintf(uep, sizeof(uep), "/sys/bus/nvmem/devices/%s/uevent", e->d_name);
                   if (read_str(uep, ue, sizeof(ue)) <= 0) continue;
-                  char nvp[384];
                   snprintf(nvp, sizeof(nvp), "/sys/bus/nvmem/devices/%s/nvmem", e->d_name);
-                  if (strstr(ue, "sdam@8500")) {
-                      snprintf(g_sdam, sizeof(g_sdam), "%s", nvp);
-                      break;
-                  }
-                  if (!fallback[0] && strstr(ue, "sdam@7100")) {
-                      snprintf(fallback, sizeof(fallback), "%s", nvp);
+                  if (strstr(ue, "sdam@8500") && !g_sdam5[0]) {
+                      snprintf(g_sdam5, sizeof(g_sdam5), "%s", nvp);
+                  } else if (strstr(ue, "sdam@7100") && !g_sdam1[0]) {
+                      snprintf(g_sdam1, sizeof(g_sdam1), "%s", nvp);
                   }
               }
               closedir(d);
-              if (!g_sdam[0] && fallback[0]) snprintf(g_sdam, sizeof(g_sdam), "%s", fallback);
           }
 
-          static void sdam_crumb(const char *tag) {
-              find_sdam();
-              if (!g_sdam[0]) return;
-              int fd = open(g_sdam, O_WRONLY | O_CLOEXEC);
-              if (fd < 0) return;
-              char buf[24];
-              memset(buf, 0, sizeof(buf));
-              snprintf(buf, sizeof(buf), "%s", tag);
-              { ssize_t _w = pwrite(fd, buf, 16, 0x60); (void)_w; }
-              close(fd);
+          /* Write 12 bytes to sdam1 @ 0x60 (leaves Q3K1 at 0x6d untouched) and 24 bytes to sdam5 @ 0x60 */
+          static void sdam_crumb(const char *short12, const char *long24) {
+              find_sdams();
+              if (g_sdam1[0] && short12) {
+                  int fd = open(g_sdam1, O_WRONLY | O_CLOEXEC);
+                  if (fd >= 0) {
+                      char b12[12];
+                      memset(b12, 0, sizeof(b12));
+                      snprintf(b12, sizeof(b12), "%.11s", short12);
+                      { ssize_t _w = pwrite(fd, b12, 12, 0x60); (void)_w; }
+                      fsync(fd);
+                      close(fd);
+                  }
+              }
+              if (g_sdam5[0] && long24) {
+                  int fd = open(g_sdam5, O_WRONLY | O_CLOEXEC);
+                  if (fd >= 0) {
+                      char b24[24];
+                      memset(b24, 0, sizeof(b24));
+                      snprintf(b24, sizeof(b24), "%.23s", long24);
+                      { ssize_t _w = pwrite(fd, b24, 24, 0x60); (void)_w; }
+                      fsync(fd);
+                      close(fd);
+                  }
+              }
           }
 
           static int find_misc_dev(dev_t *out) {
@@ -154,14 +163,11 @@ jobs:
                   nap_ms(50);
               }
               if (!dev) {
-                  klog("<4>Q3INIT misc partition not found yet\n");
+                  klog("<4>Q3INIT misc not found\n");
                   return;
               }
               unlink("/dev/q3-misc");
-              if (mknod("/dev/q3-misc", S_IFBLK | 0600, dev) != 0) {
-                  klog("<4>Q3INIT mknod misc failed: %d\n", errno);
-                  return;
-              }
+              if (mknod("/dev/q3-misc", S_IFBLK | 0600, dev) != 0) return;
               int fd = open("/dev/q3-misc", O_RDONLY | O_CLOEXEC);
               if (fd >= 0) {
                   int one = 1, ro = 0;
@@ -173,24 +179,24 @@ jobs:
               unlink("/dev/q3-misc");
           }
 
-          static void load_modules_seq(void) {
+          static int load_modules_seq(int *out_ok, int *out_fail, int *out_total) {
               static char list[32768];
+              *out_ok = 0; *out_fail = 0; *out_total = 0;
               if (read_str("/lib/modules/modules.load", list, sizeof(list)) <= 0) {
                   klog("<3>Q3INIT no /lib/modules/modules.load\n");
-                  return;
+                  return 0;
               }
               int ok = 0, fail = 0, idx = 0;
+              int first_fail_idx = -1, first_fail_err = 0;
               char *save = NULL;
               for (char *line = strtok_r(list, "\n", &save); line; line = strtok_r(NULL, "\n", &save), idx++) {
                   while (*line == ' ' || *line == '\t') line++;
                   if (!*line) continue;
-                  char c[32];
-                  snprintf(c, sizeof(c), "%03d:%s", idx, line);
-                  sdam_crumb(c);
                   char path[256];
                   snprintf(path, sizeof(path), "/lib/modules/%s", line);
                   int fd = open(path, O_RDONLY | O_CLOEXEC);
                   if (fd < 0) {
+                      if (first_fail_idx < 0) { first_fail_idx = idx; first_fail_err = errno; }
                       fail++;
                       continue;
                   }
@@ -200,21 +206,40 @@ jobs:
                   if (rc == 0 || e == EEXIST) {
                       ok++;
                   } else {
+                      if (first_fail_idx < 0) { first_fail_idx = idx; first_fail_err = e; }
                       fail++;
                       klog("<4>Q3INIT mod %03d %s rc=-%d\n", idx, line, e);
                   }
+                  /* After loading nvmem_qcom-spmi-sdam.ko, wait up to 3s for spmi_sdam* probe */
+                  if (strstr(line, "spmi-sdam")) {
+                      for (int w = 0; w < 30; w++) {
+                          find_sdams();
+                          if (g_sdam5[0] || g_sdam1[0]) break;
+                          nap_ms(100);
+                      }
+                      sdam_crumb("SDAM_UP", "Q3INIT_SDAM_UP");
+                  }
               }
-              sdam_crumb("MODS_DONE");
-              klog("<4>Q3INIT modules loaded ok=%d fail=%d total=%d\n", ok, fail, idx);
+              *out_ok = ok; *out_fail = fail; *out_total = idx;
+              char s12[32], l24[48];
+              if (first_fail_idx >= 0) {
+                  snprintf(s12, sizeof(s12), "O%dF%dE%d", ok, fail, first_fail_err);
+                  snprintf(l24, sizeof(l24), "O%dF%dT%d_m%de%d", ok, fail, idx, first_fail_idx, first_fail_err);
+              } else {
+                  snprintf(s12, sizeof(s12), "O%dF0", ok);
+                  snprintf(l24, sizeof(l24), "OK_%d/%d_ALL", ok, idx);
+              }
+              sdam_crumb(s12, l24);
+              klog("<4>Q3INIT mods ok=%d fail=%d total=%d\n", ok, fail, idx);
+              return idx;
           }
 
           static int setup_usb_acm(void) {
               (void)mkdir("/config", 0755);
               (void)mount("configfs", "/config", "configfs", 0, NULL);
 
-              /* Wait up to 8s for UDC to appear */
               char udc[260] = "";
-              for (int i = 0; i < 80; i++) {
+              for (int i = 0; i < 60; i++) {
                   DIR *d = opendir("/sys/class/udc");
                   if (d) {
                       struct dirent *e;
@@ -230,12 +255,11 @@ jobs:
                   nap_ms(100);
               }
               if (!udc[0]) {
-                  klog("<3>Q3INIT no UDC found in /sys/class/udc\n");
+                  klog("<3>Q3INIT no UDC\n");
                   return -ENOENT;
               }
 
-              const char *g = "/config/usb_gadget/q3acm";
-              (void)mkdir(g, 0755);
+              (void)mkdir("/config/usb_gadget/q3acm", 0755);
               (void)write_str("/config/usb_gadget/q3acm/idVendor", "0x1d6b");
               (void)write_str("/config/usb_gadget/q3acm/idProduct", "0x0104");
               (void)write_str("/config/usb_gadget/q3acm/bcdDevice", "0x0100");
@@ -253,15 +277,13 @@ jobs:
                                  "/config/usb_gadget/q3acm/configs/c.1/acm.gs0"); (void)_s; }
 
               int rc = write_str("/config/usb_gadget/q3acm/UDC", udc);
-              klog("<4>Q3INIT USB ACM bound to UDC=%s rc=%d\n", udc, rc);
-              sdam_crumb(rc == 0 ? "ACM_OK" : "ACM_FAIL");
+              klog("<4>Q3INIT ACM UDC=%s rc=%d\n", udc, rc);
               return rc;
           }
 
           static void start_kmsg_logger(void) {
               pid_t pid = fork();
               if (pid != 0) return;
-              /* Child streams /dev/kmsg -> /dev/ttyGS0 forever */
               int rfd = open("/dev/kmsg", O_RDONLY | O_CLOEXEC);
               if (rfd < 0) _exit(1);
               int wfd = -1;
@@ -302,16 +324,32 @@ jobs:
               (void)mkdir("/dev", 0755);
               (void)mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
               (void)mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
-              (void)mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, "mode=0755");
+              /* CONFIG_DEVTMPFS is not set in target kernel: create /dev/kmsg manually */
+              (void)unlink("/dev/kmsg");
+              (void)mknod("/dev/kmsg", S_IFCHR | 0600, makedev(1, 11));
               g_kfd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 
-              klog("<4>Q3INIT start pid=1\n");
-              load_modules_seq();
-              protect_misc_ro();
-              (void)setup_usb_acm();
-              start_kmsg_logger();
+              klog("<4>Q3INIT v2 start pid=1\n");
+              int ok = 0, fail = 0, total = 0;
+              load_modules_seq(&ok, &fail, &total);
 
-              sdam_crumb("EXEC_INIT");
+              int acm_rc = setup_usb_acm();
+              if (acm_rc == 0) start_kmsg_logger();
+
+              char s12[32], l24[48];
+              snprintf(s12, sizeof(s12), "O%dF%dU%d", ok, fail, acm_rc == 0 ? 1 : 0);
+              snprintf(l24, sizeof(l24), "O%dF%dT%d_U%d", ok, fail, total, acm_rc);
+              sdam_crumb(s12, l24);
+
+              /* Diagnostic mode (small modules.load <= 20): hold 25s for USB ACM log capture, then return to stock */
+              if (total <= 20) {
+                  nap_ms(25000);
+                  (void)write_str("/sys/module/quest_handoff/parameters/deadman", "1");
+                  for (;;) pause();
+              }
+
+              protect_misc_ro();
+              sdam_crumb("EXEC_INIT", "EXEC_INIT");
               klog("<4>Q3INIT handoff -> /init\n");
               if (g_kfd >= 0) close(g_kfd);
 
@@ -327,6 +365,6 @@ jobs:
       - name: Upload q3-init artifact
         uses: actions/upload-artifact@v4
         with:
-          name: q3-init-aarch64-${{ github.run_id }}
+          name: q3-init-v2-aarch64-${{ github.run_id }}
           retention-days: 14
           path: dist/

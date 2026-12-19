@@ -1,0 +1,3967 @@
+From b9704a3b348996b1690ba83f69b4aa7707ad0f99 Mon Sep 17 00:00:00 2001
+From: Quest3 Handoff Port <port@localhost>
+Date: Sat, 19 Dec 2026 17:05:26 +0800
+Subject: [PATCH 5/8] quest3: adopt live
+ clocks/regulators/interconnect/SMMU/UFS/USB/QMP after warm kexec (port from
+ R73)
+
+---
+ drivers/clk/qcom/common.c                     |  79 +++
+ drivers/clk/qcom/dispcc0-anorak.c             | 128 +++++
+ drivers/clk/qcom/gpucc-anorak.c               |  26 +-
+ drivers/interconnect/qcom/bcm-voter.c         | 151 +++++-
+ drivers/interconnect/qcom/icc-rpmh.c          |  45 +-
+ drivers/iommu/arm/arm-smmu/arm-smmu-qcom-pm.c |  37 +-
+ drivers/iommu/arm/arm-smmu/arm-smmu.c         | 504 ++++++++++++++++--
+ drivers/mailbox/msm_qmp.c                     |  79 +++
+ drivers/of/of_reserved_mem.c                  |  21 +-
+ drivers/power/reset/qcom-reboot-reason.c      | 438 ++++++++++++++-
+ drivers/regulator/core.c                      |  57 ++
+ drivers/regulator/proxy-consumer.c            |  73 +++
+ drivers/regulator/rpmh-regulator.c            | 285 ++++++++++
+ drivers/scsi/ufs/ufs-qcom-ice.c               |  46 +-
+ drivers/scsi/ufs/ufs-qcom.c                   | 219 +++++++-
+ drivers/scsi/ufs/ufshcd-crypto-qti.c          |  60 ++-
+ drivers/scsi/ufs/ufshcd-crypto.c              |   8 +
+ drivers/scsi/ufs/ufshcd.c                     | 347 +++++++++++-
+ drivers/scsi/ufs/ufshcd.h                     |   3 +
+ drivers/usb/dwc3/dwc3-msm-core.c              |  33 +-
+ include/linux/regulator/machine.h             |  11 +
+ include/linux/ufs-crypto-handoff.h            |  22 +
+ 22 files changed, 2563 insertions(+), 109 deletions(-)
+ create mode 100644 include/linux/ufs-crypto-handoff.h
+
+diff --git a/drivers/clk/qcom/common.c b/drivers/clk/qcom/common.c
+index 05d00b2..9200c32 100644
+--- a/drivers/clk/qcom/common.c
++++ b/drivers/clk/qcom/common.c
+@@ -433,8 +433,87 @@ int qcom_cc_probe_by_index(struct platform_device *pdev, int index,
+ }
+ EXPORT_SYMBOL_GPL(qcom_cc_probe_by_index);
+ 
++/*
++ * R73 EL1 handoff: devices such as UFS keep running on the clocks and voltage
++ * votes the previous kernel left on, without having enabled them again in this
++ * kernel. sync_state would drop those boot proxies (need_sync) and switch the
++ * clocks off under them, killing the UFS link. Keep them, like the regulator
++ * side's "unused-rail cleanup suppressed".
++ */
++static bool qcom_cc_handoff_keep_boot_clocks = true;
++module_param_named(handoff_keep_boot_clocks, qcom_cc_handoff_keep_boot_clocks, bool, 0644);
++MODULE_PARM_DESC(handoff_keep_boot_clocks,
++		 "Skip sync_state clock/voltage proxy release after an EL1 handoff");
++
++/* token of the comma list @list that occurs in @name */
++static bool r73_listed(const char *list, const char *name)
++{
++	char tok[48];
++	size_t n;
++
++	while (*list) {
++		n = strcspn(list, ",\n");
++		if (n && n < sizeof(tok)) {
++			memcpy(tok, list, n);
++			tok[n] = 0;
++			if (strstr(name, tok))
++				return true;
++		}
++		list += n;
++		if (*list)
++			list++;
++	}
++	return false;
++}
++
++static struct r73_held_cc {
++	struct device *dev;
++	const struct qcom_cc_desc *desc;
++} r73_held[16];
++static DEFINE_MUTEX(r73_held_lock);
++
++/* echo af00000,ade0000 > .../handoff_release : run the skipped sync_state of these controllers */
++static int r73_release_set(const char *val, const struct kernel_param *kp)
++{
++	int i, n = 0;
++
++	mutex_lock(&r73_held_lock);
++	for (i = 0; i < ARRAY_SIZE(r73_held); i++) {
++		struct device *dev = r73_held[i].dev;
++
++		if (!dev || !r73_listed(val, dev_name(dev)))
++			continue;
++		r73_held[i].dev = NULL;
++		dev_warn(dev, "R73_REL releasing boot clocks and voltage proxies\n");
++		clk_sync_state(dev);
++		clk_vdd_proxy_unvote(dev, r73_held[i].desc);
++		dev_warn(dev, "R73_REL released\n");
++		n++;
++	}
++	mutex_unlock(&r73_held_lock);
++	return n ? 0 : -ENOENT;
++}
++
++static const struct kernel_param_ops r73_release_ops = { .set = r73_release_set };
++module_param_cb(handoff_release, &r73_release_ops, NULL, 0200);
++
+ void qcom_cc_sync_state(struct device *dev, const struct qcom_cc_desc *desc)
+ {
++	if (qcom_cc_handoff_keep_boot_clocks) {
++		int i;
++
++		mutex_lock(&r73_held_lock);
++		for (i = 0; i < ARRAY_SIZE(r73_held); i++) {
++			if (r73_held[i].dev)
++				continue;
++			r73_held[i].dev = dev;
++			r73_held[i].desc = desc;
++			break;
++		}
++		mutex_unlock(&r73_held_lock);
++		dev_info(dev, "sync-state: handoff, keeping boot clocks and voltage proxies\n");
++		return;
++	}
+ 	dev_info(dev, "sync-state\n");
+ 	clk_sync_state(dev);
+ 
+diff --git a/drivers/clk/qcom/dispcc0-anorak.c b/drivers/clk/qcom/dispcc0-anorak.c
+index 41f4764..ba4d086 100644
+--- a/drivers/clk/qcom/dispcc0-anorak.c
++++ b/drivers/clk/qcom/dispcc0-anorak.c
+@@ -5,6 +5,7 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
++#include <linux/delay.h>
+ #include <linux/err.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+@@ -1866,6 +1867,130 @@ static const struct of_device_id disp_cc_0_anorak_match_table[] = {
+ };
+ MODULE_DEVICE_TABLE(of, disp_cc_0_anorak_match_table);
+ 
++static bool r73_pll_cold = true;
++module_param_named(pll_cold, r73_pll_cold, bool, 0444);
++MODULE_PARM_DESC(pll_cold, "Reset an inherited, running PLL0 before configuring it");
++
++static u32 r73_cc(struct regmap *m, u32 off)
++{
++	u32 v = 0;
++
++	regmap_read(m, off, &v);
++	return v;
++}
++
++static void r73_pll0_show(struct regmap *m, const char *tag)
++{
++	u32 i, bad = 0;
++
++	for (i = 0; i < 1000; i++) {
++		bad += !(r73_cc(m, 0x0) & BIT(31));
++		udelay(5);
++	}
++	pr_warn("R73_PLL0 %s mode=%#x op=%#x st=%#x l=%#x a=%#x usr=%#x/%#x cfg=%#x/%#x/%#x test=%#x/%#x/%#x unlocked=%u/1000 mdp_rcg=%#x/%#x misc=%#x\n",
++		tag, r73_cc(m, 0x0), r73_cc(m, 0x4), r73_cc(m, 0xc), r73_cc(m, 0x10),
++		r73_cc(m, 0x14), r73_cc(m, 0x18), r73_cc(m, 0x1c), r73_cc(m, 0x20),
++		r73_cc(m, 0x24), r73_cc(m, 0x28), r73_cc(m, 0x2c), r73_cc(m, 0x30),
++		r73_cc(m, 0x34), bad, r73_cc(m, 0x80dc), r73_cc(m, 0x80e0), r73_cc(m, 0xf000));
++}
++
++static void r73_pll0_cold(struct regmap *m)
++{
++	u32 old = r73_cc(m, 0x80e0);
++	int i;
++
++	r73_pll0_show(m, "inherited");
++	if (!r73_pll_cold || (r73_cc(m, 0x4) & 1) == 0)
++		return;
++	/* MDP root clock to XO, divider 1 */
++	regmap_write(m, 0x80e0, 0);
++	regmap_update_bits(m, 0x80dc, BIT(0), BIT(0));
++	for (i = 0; i < 500 && (r73_cc(m, 0x80dc) & BIT(0)); i++)
++		udelay(1);
++	if (r73_cc(m, 0x80dc) & BIT(0)) {
++		pr_err("R73_PLL0 mdp rcg switch stuck cmd=%#x, PLL left alone\n", r73_cc(m, 0x80dc));
++		regmap_write(m, 0x80e0, old);
++		return;
++	}
++	regmap_update_bits(m, 0x0, BIT(0), 0);	/* PLL_OUTCTRL */
++	regmap_update_bits(m, 0x18, 0x7, 0);	/* outputs */
++	regmap_write(m, 0x4, 0);		/* standby */
++	regmap_update_bits(m, 0x0, BIT(2), 0);	/* PLL_RESET_N */
++	mb();
++	udelay(100);
++	r73_pll0_show(m, "reset");
++}
++
++int r73_rpmh_raise(const char *name, u32 level);
++
++static const struct freq_tbl r73_mdp_tbl_500[] = {
++	F(200000000, P_MDSS_0_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
++	F(325000000, P_MDSS_0_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
++	F(375000000, P_MDSS_0_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
++	F(500000000, P_MDSS_0_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
++	{ }
++};
++static const struct freq_tbl r73_mdp_tbl_375[] = {
++	F(200000000, P_MDSS_0_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
++	F(325000000, P_MDSS_0_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
++	F(375000000, P_MDSS_0_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
++	{ }
++};
++static const struct freq_tbl r73_mdp_tbl_200[] = {
++	F(200000000, P_MDSS_0_DISP_CC_PLL0_OUT_MAIN, 3, 0, 0),
++	{ }
++};
++
++static void r73_pll0_sweep(struct regmap *m)
++{
++	static const u32 mhz[] = { 600, 975, 1125, 1500, 1650 };
++	static const struct { const char *tag; u32 mx, mm; } st[] = {
++		{ "inherited", 0, 0 }, { "mx256", 256, 256 }, { "mx384", 384, 256 },
++		{ "all384", 384, 384 }, { "all416", 416, 416 } };
++	struct clk *c = mdss_0_disp_cc_pll0.clkr.hw.clk;
++	u32 bad[ARRAY_SIZE(mhz)], s, r, i;
++	int rc;
++
++	if (IS_ERR_OR_NULL(c))
++		return;
++	clk_set_rate(c, 600000000);
++	rc = clk_prepare_enable(c);
++	if (rc) {
++		pr_err("R73_PLL0 sweep enable rc=%d\n", rc);
++		return;
++	}
++	for (s = 0; s < ARRAY_SIZE(st); s++) {
++		if (st[s].mx) {
++			r73_rpmh_raise("mx.lvl", st[s].mx);
++			r73_rpmh_raise("cx.lvl", st[s].mm);
++			r73_rpmh_raise("mmcx.lvl", st[s].mm);
++			udelay(200);
++		}
++		for (r = 0; r < ARRAY_SIZE(mhz); r++) {
++			rc = clk_set_rate(c, mhz[r] * 1000000UL);
++			udelay(100);
++			for (i = 0, bad[r] = 0; i < 1000; i++) {
++				bad[r] += !(r73_cc(m, 0x0) & BIT(31));
++				udelay(5);
++			}
++			if (rc)
++				pr_warn("R73_PLL0 sweep set %u rc=%d\n", mhz[r], rc);
++		}
++		pr_warn("R73_PLL0 sweep %s unlocked/1000: 600=%u 975=%u 1125=%u 1500=%u 1650=%u l=%#x a=%#x\n",
++			st[s].tag, bad[0], bad[1], bad[2], bad[3], bad[4],
++			r73_cc(m, 0x10), r73_cc(m, 0x14));
++		if (!bad[3] && !bad[4])
++			break;
++	}
++	if (bad[4])
++		mdss_0_disp_cc_mdss_mdp_clk_src.freq_tbl = !bad[3] ? r73_mdp_tbl_500 :
++			!bad[2] ? r73_mdp_tbl_375 : r73_mdp_tbl_200;
++	pr_warn("R73_PLL0 sweep done, mdp max=%u MHz\n",
++		!bad[4] ? 550 : !bad[3] ? 500 : !bad[2] ? 375 : 200);
++	clk_set_rate(c, 600000000);
++	clk_disable_unprepare(c);
++}
++
+ static int disp_cc_0_anorak_probe(struct platform_device *pdev)
+ {
+ 	struct regmap *regmap;
+@@ -1883,7 +2008,9 @@ static int disp_cc_0_anorak_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	r73_pll0_cold(regmap);
+ 	clk_lucid_evo_pll_configure(&mdss_0_disp_cc_pll0, regmap, &mdss_0_disp_cc_pll0_config);
++	r73_pll0_show(regmap, "configured");
+ 	clk_lucid_evo_pll_configure(&mdss_0_disp_cc_pll1, regmap, &mdss_0_disp_cc_pll1_config);
+ 
+ 	/* Enable clock gating for MDP clocks */
+@@ -1901,6 +2028,7 @@ static int disp_cc_0_anorak_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	r73_pll0_sweep(regmap);
+ 	pm_runtime_put_sync(&pdev->dev);
+ 	dev_info(&pdev->dev, "Registered DISP CC 0 clocks\n");
+ 
+diff --git a/drivers/clk/qcom/gpucc-anorak.c b/drivers/clk/qcom/gpucc-anorak.c
+index 567865e..f72846d 100644
+--- a/drivers/clk/qcom/gpucc-anorak.c
++++ b/drivers/clk/qcom/gpucc-anorak.c
+@@ -619,6 +619,24 @@ static const struct of_device_id gpu_cc_anorak_match_table[] = {
+ };
+ MODULE_DEVICE_TABLE(of, gpu_cc_anorak_match_table);
+ 
++static bool r73_keep_plls = true;
++module_param_named(handoff_keep_plls, r73_keep_plls, bool, 0444);
++
++static void r73_gpucc_dump_pll(struct device *dev, struct regmap *regmap,
++			       struct clk_alpha_pll *pll, const char *name)
++{
++	u32 mode = 0, l = 0, alpha = 0, user = 0, opmode = 0, status = 0;
++
++	regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_MODE], &mode);
++	regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_L_VAL], &l);
++	regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_ALPHA_VAL], &alpha);
++	regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_USER_CTL], &user);
++	regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_OPMODE], &opmode);
++	regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_STATUS], &status);
++	dev_warn(dev, "R73_GPUCC %s mode=%#x l=%#x alpha=%#x user_ctl=%#x opmode=%#x status=%#x keep=%d\n",
++		 name, mode, l, alpha, user, opmode, status, r73_keep_plls);
++}
++
+ static int gpu_cc_anorak_probe(struct platform_device *pdev)
+ {
+ 	struct regmap *regmap;
+@@ -628,8 +646,12 @@ static int gpu_cc_anorak_probe(struct platform_device *pdev)
+ 	if (IS_ERR(regmap))
+ 		return PTR_ERR(regmap);
+ 
+-	clk_lucid_evo_pll_configure(&gpu_cc_pll0, regmap, &gpu_cc_pll0_config);
+-	clk_lucid_evo_pll_configure(&gpu_cc_pll1, regmap, &gpu_cc_pll1_config);
++	r73_gpucc_dump_pll(&pdev->dev, regmap, &gpu_cc_pll0, "pll0");
++	r73_gpucc_dump_pll(&pdev->dev, regmap, &gpu_cc_pll1, "pll1");
++	if (!r73_keep_plls) {
++		clk_lucid_evo_pll_configure(&gpu_cc_pll0, regmap, &gpu_cc_pll0_config);
++		clk_lucid_evo_pll_configure(&gpu_cc_pll1, regmap, &gpu_cc_pll1_config);
++	}
+ 
+ 	regmap_write(regmap, 0x9534, 0x0);
+ 
+diff --git a/drivers/interconnect/qcom/bcm-voter.c b/drivers/interconnect/qcom/bcm-voter.c
+index 55ac249..8527595 100644
+--- a/drivers/interconnect/qcom/bcm-voter.c
++++ b/drivers/interconnect/qcom/bcm-voter.c
+@@ -19,6 +19,116 @@
+ static LIST_HEAD(bcm_voters);
+ static DEFINE_MUTEX(bcm_voter_lock);
+ 
++/*
++ * R73 EL1 handoff: the previous kernel's votes are still live in the apps DRV,
++ * and several bus masters (UFS, USB, ...) keep running on them without having
++ * voted again in this kernel. A new apps vote for a BCM replaces the inherited
++ * one, so never send a value below the highest value this kernel has sent for
++ * that BCM (per bucket) while handoff_hold is set.
++ */
++static bool bcm_handoff_hold = true;
++module_param_named(handoff_hold, bcm_handoff_hold, bool, 0644);
++MODULE_PARM_DESC(handoff_hold, "Never lower a BCM vote after an EL1 handoff");
++static int bcm_handoff_trace = 400;
++module_param_named(handoff_trace, bcm_handoff_trace, int, 0644);
++MODULE_PARM_DESC(handoff_trace, "Number of R73_BCM trace lines left");
++static unsigned int bcm_handoff_held;
++module_param_named(handoff_held, bcm_handoff_held, uint, 0444);
++/*
++ * Like rpmh-regulator's handoff mode: aggregate and trace, but keep every vote
++ * the previous kernel left in the apps DRV instead of replacing it. A first
++ * vote from this kernel (e.g. a consumer's initial 0) would otherwise drop the
++ * bandwidth that UFS/USB are still running on.
++ */
++static bool bcm_handoff_novote = true;
++module_param_named(handoff_novote, bcm_handoff_novote, bool, 0644);
++MODULE_PARM_DESC(handoff_novote, "Do not send BCM votes after an EL1 handoff (keep inherited votes)");
++static unsigned int bcm_handoff_suppressed;
++module_param_named(handoff_suppressed, bcm_handoff_suppressed, uint, 0444);
++
++void r73_votes_live_begin(bool *was);
++void r73_votes_live_end(bool was);
++
++static char *bcm_handoff_allow = "MM0";
++module_param_named(handoff_allow, bcm_handoff_allow, charp, 0444);
++MODULE_PARM_DESC(handoff_allow, "BCMs the apps voter still sends while handoff_novote is set");
++
++static bool r73_bcm_allowed(struct device *dev, const char *name)
++{
++	const char *p = bcm_handoff_allow;
++	size_t n = strlen(name);
++
++	/* the display RSC is a separate DRV whose registers may be unpowered */
++	if (!strstr(dev_name(dev->parent), "17a00000"))
++		return false;
++	while (p && *p) {
++		if (!strncmp(p, name, n) && (p[n] == ',' || !p[n]))
++			return true;
++		p = strchr(p, ',');
++		if (p)
++			p++;
++	}
++	return false;
++}
++
++#define R73_BCM_SLOTS 256
++struct r73_bcm_floor {
++	const struct qcom_icc_bcm *bcm;
++	u64 x[QCOM_ICC_NUM_BUCKETS];
++	u64 y[QCOM_ICC_NUM_BUCKETS];
++	u64 px, py;	/* last AMC values printed */
++	bool printed;
++};
++static struct r73_bcm_floor r73_bcm_floors[R73_BCM_SLOTS];
++static DEFINE_SPINLOCK(r73_bcm_floor_lock);
++
++/* Returns true when a vote was raised to the floor; *changed tells whether the
++ * AMC value differs from the last one traced for this BCM. */
++static bool r73_bcm_hold(struct qcom_icc_bcm *bcm, bool *changed)
++{
++	struct r73_bcm_floor *f = NULL;
++	bool held = false;
++	unsigned long flags;
++	int i, b;
++
++	spin_lock_irqsave(&r73_bcm_floor_lock, flags);
++	for (i = 0; i < R73_BCM_SLOTS; i++) {
++		if (r73_bcm_floors[i].bcm == bcm || !r73_bcm_floors[i].bcm) {
++			f = &r73_bcm_floors[i];
++			break;
++		}
++	}
++	if (f) {
++		f->bcm = bcm;
++		for (b = 0; b < QCOM_ICC_NUM_BUCKETS; b++) {
++			if (bcm_handoff_hold) {
++				if (bcm->vote_x[b] < f->x[b]) {
++					bcm->vote_x[b] = f->x[b];
++					held = true;
++				}
++				if (bcm->vote_y[b] < f->y[b]) {
++					bcm->vote_y[b] = f->y[b];
++					held = true;
++				}
++			}
++			f->x[b] = max(f->x[b], bcm->vote_x[b]);
++			f->y[b] = max(f->y[b], bcm->vote_y[b]);
++		}
++	}
++	if (held)
++		bcm_handoff_held++;
++	*changed = true;
++	if (f) {
++		*changed = !f->printed || f->px != bcm->vote_x[QCOM_ICC_BUCKET_AMC] ||
++			   f->py != bcm->vote_y[QCOM_ICC_BUCKET_AMC];
++		f->printed = true;
++		f->px = bcm->vote_x[QCOM_ICC_BUCKET_AMC];
++		f->py = bcm->vote_y[QCOM_ICC_BUCKET_AMC];
++	}
++	spin_unlock_irqrestore(&r73_bcm_floor_lock, flags);
++	return held;
++}
++
+ /**
+  * struct bcm_voter - Bus Clock Manager voter
+  * @dev: reference to the device that communicates with the BCM
+@@ -321,8 +431,19 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
+ 		return -ENODEV;
+ 
+ 	mutex_lock(&voter->lock);
+-	list_for_each_entry(bcm, &voter->commit_list, list)
++	list_for_each_entry(bcm, &voter->commit_list, list) {
++		bool held, changed;
++
+ 		bcm_aggregate(bcm, voter->init);
++		held = r73_bcm_hold(bcm, &changed);
++		if (bcm_handoff_trace > 0 && (changed || held)) {
++			bcm_handoff_trace--;
++			pr_warn("R73_BCM %s amc x=%llu y=%llu init=%d%s\n", bcm->name,
++				bcm->vote_x[QCOM_ICC_BUCKET_AMC],
++				bcm->vote_y[QCOM_ICC_BUCKET_AMC], voter->init,
++				held ? " HELD" : "");
++		}
++	}
+ 
+ 	/*
+ 	 * Pre sort the BCMs based on VCD for ease of generating a command list
+@@ -332,6 +453,32 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
+ 	 * to be sorted every commit since we can't guarantee the order in which
+ 	 * the BCMs are added to the list.
+ 	 */
++	if (bcm_handoff_novote) {
++		if (!bcm_handoff_suppressed++)
++			pr_warn("R73_BCM handoff_novote: keeping inherited BCM votes\n");
++		list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
++			if (!r73_bcm_allowed(voter->dev, bcm->name))
++				list_del_init(&bcm->list);
++		if (list_empty(&voter->commit_list))
++			goto out;
++		tcs_list_gen(voter, QCOM_ICC_BUCKET_AMC, cmds, commit_idx);
++		if (!commit_idx[0])
++			goto out;
++		{
++			static u32 last;
++			bool was;
++
++			if (cmds[0].data == last)	/* unchanged: already live */
++				goto out;
++			last = cmds[0].data;
++			r73_votes_live_begin(&was);
++			ret = rpmh_write_batch(voter->dev, RPMH_ACTIVE_ONLY_STATE, cmds, commit_idx);
++			r73_votes_live_end(was);
++		}
++		pr_warn_ratelimited("R73_BCM sent data=%#x ret=%d\n", cmds[0].data, ret);
++		goto out;
++	}
++
+ 	list_sort(NULL, &voter->commit_list, cmp_vcd);
+ 
+ 	/*
+@@ -358,6 +505,8 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
+ 	 * Interconnect doesn't know when the RSC is in solver, so just always
+ 	 * send AMC and ignore the harmless error response.
+ 	 */
++	if (ret && bcm_handoff_trace > 0)
++		pr_warn("R73_BCM amc ret=%d\n", ret);
+ 	if (ret && ret != -EBUSY) {
+ 		pr_err("Error sending AMC RPMH requests (%d)\n", ret);
+ 		goto out;
+diff --git a/drivers/interconnect/qcom/icc-rpmh.c b/drivers/interconnect/qcom/icc-rpmh.c
+index 9405206..f0e458a 100644
+--- a/drivers/interconnect/qcom/icc-rpmh.c
++++ b/drivers/interconnect/qcom/icc-rpmh.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/interconnect.h>
+ #include <linux/interconnect-provider.h>
+ #include <linux/module.h>
+@@ -21,6 +22,23 @@
+ static LIST_HEAD(qnoc_probe_list);
+ static DEFINE_MUTEX(probe_list_lock);
+ 
++/* R73: see drivers/interconnect/qcom/icc-rpmh.c handoff notes below. */
++static bool icc_handoff_skip_qos = true;
++module_param_named(handoff_skip_qos, icc_handoff_skip_qos, bool, 0444);
++MODULE_PARM_DESC(handoff_skip_qos,
++		 "Keep the QoS programmed by the previous kernel after an EL1 handoff");
++static bool icc_handoff_trace = true;
++module_param_named(handoff_trace, icc_handoff_trace, bool, 0644);
++MODULE_PARM_DESC(handoff_trace, "Log interconnect probe steps (R73_QNOC)");
++
++#define r73_qnoc_step(dev, fmt, ...)					\
++	do {								\
++		if (icc_handoff_trace) {				\
++			dev_warn(dev, "R73_QNOC " fmt "\n", ##__VA_ARGS__);	\
++			msleep(40);					\
++		}							\
++	} while (0)
++
+ /**
+  * qcom_icc_pre_aggregate - cleans up stale values from prior icc_set
+  * @node: icc node to operate on
+@@ -424,6 +442,8 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
++	r73_qnoc_step(&pdev->dev, "voters ok num=%zu skip_qos=%d", qp->num_voters,
++		      icc_handoff_skip_qos);
+ 	qp->regmap = qcom_icc_rpmh_map(pdev, desc);
+ 	if (IS_ERR(qp->regmap))
+ 		return PTR_ERR(qp->regmap);
+@@ -431,6 +451,7 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
+ 	qp->num_clks = devm_clk_bulk_get_all(qp->dev, &qp->clks);
+ 	if (qp->num_clks < 0)
+ 		return qp->num_clks;
++	r73_qnoc_step(&pdev->dev, "regmap+clks ok clks=%d", qp->num_clks);
+ 
+ 	ret = icc_provider_add(provider);
+ 	if (ret) {
+@@ -440,10 +461,14 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
+ 
+ 	for (i = 0; i < qp->num_bcms; i++)
+ 		qcom_icc_bcm_init(qp->bcms[i], &pdev->dev);
++	r73_qnoc_step(&pdev->dev, "provider added bcms=%zu nodes=%zu", qp->num_bcms, num_nodes);
+ 
+-	ret = enable_qos_deps(qp);
+-	if (ret)
+-		goto provider_del;
++	if (!icc_handoff_skip_qos) {
++		ret = enable_qos_deps(qp);
++		if (ret)
++			goto provider_del;
++		r73_qnoc_step(&pdev->dev, "qos deps enabled");
++	}
+ 
+ 	for (i = 0; i < num_nodes; i++) {
+ 		size_t j;
+@@ -461,7 +486,10 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
+ 		}
+ 
+ 		if (qnodes[i]->qosbox) {
+-			qnodes[i]->noc_ops->set_qos(qnodes[i]);
++			if (!icc_handoff_skip_qos) {
++				r73_qnoc_step(&pdev->dev, "set_qos %s", qnodes[i]->name);
++				qnodes[i]->noc_ops->set_qos(qnodes[i]);
++			}
+ 			qnodes[i]->qosbox->initialized = true;
+ 		}
+ 
+@@ -480,7 +508,9 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
+ 	}
+ 	data->num_nodes = num_nodes;
+ 
+-	disable_qos_deps(qp);
++	if (!icc_handoff_skip_qos)
++		disable_qos_deps(qp);
++	r73_qnoc_step(&pdev->dev, "nodes added");
+ 
+ 	platform_set_drvdata(pdev, qp);
+ 
+@@ -500,7 +530,8 @@ err:
+ 		icc_node_destroy(node->id);
+ 	}
+ 
+-	clk_bulk_disable_unprepare(qp->num_clks, qp->clks);
++	if (!icc_handoff_skip_qos)
++		clk_bulk_disable_unprepare(qp->num_clks, qp->clks);
+ 	clk_bulk_put_all(qp->num_clks, qp->clks);
+ provider_del:
+ 	icc_provider_del(provider);
+@@ -549,6 +580,7 @@ void qcom_icc_rpmh_sync_state(struct device *dev)
+ 		return;
+ 	}
+ 
++	r73_qnoc_step(dev, "sync_state providers=%d", num_providers);
+ 	list_for_each_entry(qp, &qnoc_probe_list, probe_list) {
+ 		int i;
+ 
+@@ -566,6 +598,7 @@ void qcom_icc_rpmh_sync_state(struct device *dev)
+ 			}
+ 		}
+ 	}
++	r73_qnoc_step(dev, "sync_state done");
+ 
+ 	mutex_unlock(&probe_list_lock);
+ }
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom-pm.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom-pm.c
+index 81b81ab..521795a 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom-pm.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom-pm.c
+@@ -5,6 +5,7 @@
+ #include <linux/clk.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/interconnect.h>
++#include <linux/moduleparam.h>
+ #include <linux/of_platform.h>
+ #include <linux/iopoll.h>
+ #include "arm-smmu.h"
+@@ -14,6 +15,24 @@
+ #define ARM_SMMU_ICC_PEAK_BW_LOW	0
+ #define ARM_SMMU_ICC_ACTIVE_ONLY_TAG	0x3
+ 
++static bool handoff_skip_tcu_icc;
++module_param(handoff_skip_tcu_icc, bool, 0444);
++MODULE_PARM_DESC(handoff_skip_tcu_icc,
++	"Diagnostic only: keep inherited Apps SMMU interconnect vote on handoff");
++
++static bool arm_smmu_skip_tbu_icc(struct arm_smmu_power_resources *pwr)
++{
++	return handoff_skip_tcu_icc &&
++		of_device_is_compatible(pwr->dev->of_node, "qcom,qsmmuv500-tbu");
++}
++
++static bool arm_smmu_skip_tcu_icc(struct arm_smmu_power_resources *pwr)
++{
++	return handoff_skip_tcu_icc &&
++		of_node_name_eq(pwr->dev->of_node, "apps-smmu") &&
++		of_device_is_compatible(pwr->dev->of_node, "qcom,qsmmu-v500");
++}
++
+ /*
+  * Theoretically, our interconnect does not guarantee the order between
+  * writes to different "register blocks" even with device memory type.
+@@ -90,6 +109,10 @@ static void arm_smmu_disable_clocks(struct arm_smmu_power_resources *pwr)
+ 
+ static int arm_smmu_raise_interconnect_bw(struct arm_smmu_power_resources *pwr)
+ {
++	if (arm_smmu_skip_tcu_icc(pwr)) {
++		dev_info(pwr->dev, "handoff: TCU interconnect vote unchanged (diagnostic)\n");
++		return 0;
++	}
+ 	if (!pwr->icc_path)
+ 		return 0;
+ 	return icc_set_bw(pwr->icc_path, ARM_SMMU_ICC_AVG_BW,
+@@ -98,7 +121,7 @@ static int arm_smmu_raise_interconnect_bw(struct arm_smmu_power_resources *pwr)
+ 
+ static void arm_smmu_lower_interconnect_bw(struct arm_smmu_power_resources *pwr)
+ {
+-	if (!pwr->icc_path)
++	if (arm_smmu_skip_tcu_icc(pwr) || !pwr->icc_path)
+ 		return;
+ 	WARN_ON(icc_set_bw(pwr->icc_path, ARM_SMMU_ICC_AVG_BW,
+ 			   ARM_SMMU_ICC_PEAK_BW_LOW));
+@@ -285,6 +308,18 @@ static int arm_smmu_init_interconnect(struct arm_smmu_power_resources *pwr)
+ {
+ 	struct device *dev = pwr->dev;
+ 
++	/* TBUs follow the same diagnostic: no icc path, so power on/off never votes RPMH for them. */
++	if (arm_smmu_skip_tbu_icc(pwr)) {
++		dev_info(dev, "handoff: TBU interconnect path not acquired (diagnostic)\n");
++		return 0;
++	}
++
++	/* Do not acquire a devm path: its failure cleanup votes zero via icc_put(). */
++	if (arm_smmu_skip_tcu_icc(pwr)) {
++		dev_info(dev, "handoff: TCU interconnect path not acquired (diagnostic)\n");
++		return 0;
++	}
++
+ 	/* We don't want the interconnect APIs to print an error message */
+ 	if (!of_find_property(dev->of_node, "interconnects", NULL)) {
+ 		dev_dbg(dev, "No interconnect info\n");
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+index 7dd1a67..1f23d1e 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -86,6 +86,59 @@ module_param(disable_bypass, bool, S_IRUGO);
+ MODULE_PARM_DESC(disable_bypass,
+ 	"Disable bypass streams such that incoming transactions from devices that are not attached to an iommu domain will report an abort back to the device and will not be allowed to pass through the SMMU.");
+ 
++/*
++ * Kernel handoff (kexec from a running kernel): masters such as SPSS or the
++ * PCIe WLAN keep issuing DMA across the switch. A normal probe rewrites every
++ * stream mapping to FAULT and disables every context bank, which breaks those
++ * masters and the platform resets without a panic. With handoff_adopt the
++ * driver adopts every valid stream mapping it finds, pins it, and leaves the
++ * matching registers and context banks exactly as the previous kernel left
++ * them. Off by default, so a cold boot is unchanged.
++ */
++static bool handoff_adopt;
++module_param(handoff_adopt, bool, S_IRUGO);
++MODULE_PARM_DESC(handoff_adopt,
++	"Adopt and leave untouched every live stream mapping and its context bank at probe (kernel handoff only).");
++static int handoff_adopted = -1;
++module_param(handoff_adopted, int, S_IRUGO);
++MODULE_PARM_DESC(handoff_adopted,
++	"Read-only result: number of stream mappings adopted at probe, -1 if adoption did not run.");
++static atomic_t handoff_identity_devs = ATOMIC_INIT(0);
++static int handoff_identity_get(char *buf, const struct kernel_param *kp)
++{
++	return sprintf(buf, "%d\n", atomic_read(&handoff_identity_devs));
++}
++static const struct kernel_param_ops handoff_identity_ops = {
++	.get = handoff_identity_get,
++};
++module_param_cb(handoff_identity_devs, &handoff_identity_ops, NULL, 0444);
++/*
++ * Bisection aid for kernel handoff: stop arm_smmu_device_probe() at a fixed
++ * point and report success without registering anything. drvdata stays NULL,
++ * so remove/shutdown return early and no further hardware writes happen.
++ * 0 = normal probe. 1 = after impl init (TBUs populated), before resource acquisition.
++ * 5 = after resource acquisition (may set clock rate), before power on.
++ * 2 = after power on (clock + interconnect vote), before ID register probe.
++ * 3 = after ID probe, IRQs and stream adoption, before iommu registration.
++ * 4 = after global reset and self tests, before bus_set_iommu.
++ */
++static int handoff_probe_stop;
++module_param(handoff_probe_stop, int, S_IRUGO);
++MODULE_PARM_DESC(handoff_probe_stop, "Debug: stop SMMU probe at point 1, 5, or 2..4 (0 = full probe).");
++static int handoff_probe_stopped_at;
++module_param(handoff_probe_stopped_at, int, S_IRUGO);
++MODULE_PARM_DESC(handoff_probe_stopped_at, "Read-only result: probe stop point actually reached (0 = none).");
++#define ARM_SMMU_HANDOFF_STOP(n)						\
++	do {									\
++		if (handoff_probe_stop == (n)) {				\
++			handoff_probe_stopped_at = (n);				\
++			dev_info(dev, "handoff: probe stopped at point %d\n", (n));	\
++			return 0;						\
++		}								\
++	} while (0)
++MODULE_PARM_DESC(handoff_identity_devs,
++	"Read-only result: masters given an identity default domain because their stream was adopted.");
++
+ #define s2cr_init_val (struct arm_smmu_s2cr){				\
+ 	.type = disable_bypass ? S2CR_TYPE_FAULT : S2CR_TYPE_BYPASS,	\
+ }
+@@ -953,6 +1006,9 @@ static irqreturn_t arm_smmu_context_fault_retry(struct arm_smmu_domain *smmu_dom
+ }
+ #endif
+ 
++static bool r73_fatal_faults;
++module_param_named(r73_fatal_faults, r73_fatal_faults, bool, 0644);
++
+ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
+ {
+ 	u32 fsr;
+@@ -1009,7 +1065,12 @@ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
+ 			print_fault_regs(smmu_domain, smmu, idx);
+ 			arm_smmu_verify_fault(smmu_domain, smmu, idx);
+ 		}
+-		BUG_ON(!test_bit(DOMAIN_ATTR_NON_FATAL_FAULTS, smmu_domain->attributes));
++		if (r73_fatal_faults)
++			BUG_ON(!test_bit(DOMAIN_ATTR_NON_FATAL_FAULTS, smmu_domain->attributes));
++		else if (!test_bit(DOMAIN_ATTR_NON_FATAL_FAULTS, smmu_domain->attributes))
++			dev_err_ratelimited(smmu->dev,
++				"R73_SMMU unhandled context fault cb=%d fsr=%#x: terminated, not fatal\n",
++				idx, fsr);
+ 	}
+ 	if (ret != -EBUSY) {
+ 		arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_FSR, fsr);
+@@ -1475,10 +1536,35 @@ static const struct qcom_iommu_pgtable_ops arm_smmu_pgtable_ops = {
+ 	.tlb_sync = arm_smmu_qcom_tlb_sync,
+ };
+ 
++static bool arm_smmu_handoff_takeover_dev(struct device *dev);
++static bool arm_smmu_handoff_reuse_cb_dev(struct device *dev);
++
++static int arm_smmu_handoff_pinned_cb(struct device *dev)
++{
++	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
++	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
++	int i, idx;
++
++	if (!fwspec || !cfg)
++		return -ENODEV;
++	for_each_cfg_sme(cfg, fwspec, i, idx)
++		if (cfg->smmu->s2crs[idx].pinned && cfg->smmu->s2crs[idx].cb_handoff)
++			return cfg->smmu->s2crs[idx].cbndx;
++	return -ENOENT;
++}
++
+ static int arm_smmu_alloc_context_bank(struct arm_smmu_domain *smmu_domain,
+ 				       struct arm_smmu_device *smmu,
+ 				       struct device *dev, unsigned int start)
+ {
++	if (arm_smmu_handoff_takeover_dev(dev) || arm_smmu_handoff_reuse_cb_dev(dev)) {
++		int cb = arm_smmu_handoff_pinned_cb(dev);
++
++		if (cb >= 0) {
++			dev_info(dev, "handoff: takeover reuses pinned context bank %d\n", cb);
++			return cb;
++		}
++	}
+ 	if (smmu->impl && smmu->impl->alloc_context_bank)
+ 		return smmu->impl->alloc_context_bank(smmu_domain, smmu, dev, start);
+ 
+@@ -2047,7 +2133,13 @@ static int arm_smmu_master_alloc_smes(struct device *dev)
+ 			goto sme_err;
+ 
+ 		idx = ret;
+-		if (smrs && smmu->s2crs[idx].count == 0) {
++		/*
++		 * An adopted entry keeps the previous kernel's SMR: replacing its
++		 * id/mask with this master's (possibly narrower) pair would leave
++		 * other live stream IDs unmatched.
++		 */
++		if (smrs && smmu->s2crs[idx].count == 0 &&
++		    !(handoff_adopt && smmu->s2crs[idx].pinned)) {
+ 			smrs[idx].id = sid;
+ 			smrs[idx].mask = mask;
+ 			smrs[idx].valid = true;
+@@ -2060,6 +2152,9 @@ static int arm_smmu_master_alloc_smes(struct device *dev)
+ 
+ 	/* It worked! Now, poke the actual hardware */
+ 	for_each_cfg_sme(cfg, fwspec, i, idx) {
++		/* Adopted entries already hold the live configuration. */
++		if (handoff_adopt && smmu->s2crs[idx].pinned)
++			continue;
+ 		arm_smmu_write_sme(smmu, idx);
+ 	}
+ 
+@@ -2091,6 +2186,92 @@ static void arm_smmu_master_free_smes(struct arm_smmu_master_cfg *cfg,
+ 	mutex_unlock(&smmu->stream_map_mutex);
+ }
+ 
++/*
++ * Kernel handoff only: stream IDs that keep the previous kernel context bank
++ * but run it with stage-1 translation disabled (SCTLR.M = 0) while the S2CR
++ * stays TRANS pointing at that same bank. The stock DMA path (dma-direct)
++ * hands physical addresses to the device, so the bank must not translate;
++ * writing S2CR = BYPASS instead is refused by the hypervisor on some targets.
++ */
++static unsigned int handoff_s1_bypass_sids[8];
++static unsigned int handoff_nr_s1_bypass_sids;
++module_param_array(handoff_s1_bypass_sids, uint, &handoff_nr_s1_bypass_sids, 0444);
++MODULE_PARM_DESC(handoff_s1_bypass_sids, "Kernel handoff only: adopted stream IDs whose context bank is reused with stage-1 translation off.");
++static atomic_t handoff_s1_bypass_devs = ATOMIC_INIT(0);
++static int handoff_s1_bypass_get(char *buf, const struct kernel_param *kp)
++{
++	return sprintf(buf, "%d\n", atomic_read(&handoff_s1_bypass_devs));
++}
++static const struct kernel_param_ops handoff_s1_bypass_ops = {
++	.get = handoff_s1_bypass_get,
++};
++module_param_cb(handoff_s1_bypass_devs, &handoff_s1_bypass_ops, NULL, 0444);
++MODULE_PARM_DESC(handoff_s1_bypass_devs,
++	"Read-only result: masters given an unmanaged S1-bypass domain on an adopted bank.");
++
++/*
++ * True when this master owns an adopted (pinned) translating stream whose
++ * stream ID was listed in handoff_s1_bypass_sids. Only an exact single-stream
++ * SMR is accepted; a shared bank would be silently broken for the other users.
++ */
++static bool arm_smmu_handoff_s1_bypass_master(struct device *dev)
++{
++	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
++	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
++	unsigned int i;
++	int k, idx;
++
++	if (!handoff_adopt || !handoff_nr_s1_bypass_sids)
++		return false;
++	if (!cfg || !fwspec || !cfg->smmu->smrs)
++		return false;
++
++	for_each_cfg_sme(cfg, fwspec, k, idx) {
++		if (!cfg->smmu->s2crs[idx].pinned)
++			continue;
++		if (cfg->smmu->s2crs[idx].type != S2CR_TYPE_TRANS)
++			continue;
++		for (i = 0; i < handoff_nr_s1_bypass_sids; i++) {
++			if (handoff_s1_bypass_sids[i] != cfg->smmu->smrs[idx].id)
++				continue;
++			if (cfg->smmu->smrs[idx].mask) {
++				dev_warn(dev, "handoff: sid 0x%x SMR mask 0x%x is not exact, S1 bypass refused\n",
++					 cfg->smmu->smrs[idx].id, cfg->smmu->smrs[idx].mask);
++				continue;
++			}
++			return true;
++		}
++	}
++	return false;
++}
++/*
++ * Kernel handoff only: stream IDs whose adopted S2CR is rewritten to BYPASS
++ * when the master attaches to an identity domain. Only an exact single-stream
++ * SMR (mask 0) is touched, so no other master can be affected.
++ */
++static unsigned int handoff_bypass_sids[8];
++static unsigned int handoff_nr_bypass_sids;
++module_param_array(handoff_bypass_sids, uint, &handoff_nr_bypass_sids, 0444);
++MODULE_PARM_DESC(handoff_bypass_sids, "Kernel handoff only: stream IDs whose adopted S2CR is rewritten to BYPASS at attach (exact single-stream SMR only).");
++
++static bool arm_smmu_handoff_bypass_sme(struct arm_smmu_device *smmu, int idx)
++{
++	unsigned int i;
++
++	if (!handoff_adopt || !handoff_nr_bypass_sids || !smmu->smrs)
++		return false;
++	for (i = 0; i < handoff_nr_bypass_sids; i++) {
++		if (handoff_bypass_sids[i] != smmu->smrs[idx].id)
++			continue;
++		if (smmu->smrs[idx].mask) {
++			dev_warn(smmu->dev, "handoff: sid 0x%x SMR mask 0x%x is not exact, bypass refused\n", smmu->smrs[idx].id, smmu->smrs[idx].mask);
++			return false;
++		}
++		return true;
++	}
++	return false;
++}
++
+ static int arm_smmu_domain_add_master(struct arm_smmu_domain *smmu_domain,
+ 				      struct arm_smmu_master_cfg *cfg,
+ 				      struct iommu_fwspec *fwspec)
+@@ -2111,9 +2292,12 @@ static int arm_smmu_domain_add_master(struct arm_smmu_domain *smmu_domain,
+ 		if (type == s2cr[idx].type && cbndx == s2cr[idx].cbndx)
+ 			continue;
+ 
+-		/* Don't bypasss pinned streams; leave them as they are */
+-		if (type == S2CR_TYPE_BYPASS && s2cr[idx].pinned)
+-			continue;
++		/* Do not bypass pinned streams unless handoff asked for this sid */
++		if (type == S2CR_TYPE_BYPASS && s2cr[idx].pinned) {
++			if (!arm_smmu_handoff_bypass_sme(smmu, idx))
++				continue;
++			dev_info(smmu->dev, "handoff: S2CR %d sid 0x%x rewritten to bypass\n", idx, smmu->smrs[idx].id);
++		}
+ 
+ 		s2cr[idx].type = type;
+ 		s2cr[idx].privcfg = S2CR_PRIVCFG_DEFAULT;
+@@ -2207,6 +2391,18 @@ static int arm_smmu_setup_default_domain(struct device *dev,
+ 	ret = of_property_read_string(np, "qcom,iommu-dma", &str);
+ 	if (ret)
+ 		str = "default";
++	if (arm_smmu_handoff_s1_bypass_master(dev)) {
++		/*
++		 * The adopted bank is still translating with the previous kernel page
++		 * tables while this kernel hands out physical addresses. Reuse the bank
++		 * with stage-1 translation off, and drop fastmap (its DMA ops replace the
++		 * physical-address path this relies on).
++		 */
++		__arm_smmu_domain_set_attr(domain, DOMAIN_ATTR_S1_BYPASS, &attr);
++		if (!strcmp(str, "fastmap"))
++			str = "atomic";
++		dev_info(dev, "handoff: adopted stream runs on its stock bank with S1 translation off\n");
++	}
+ 
+ 	if (!strcmp(str, "bypass")) {
+ 		__arm_smmu_domain_set_attr(
+@@ -3124,7 +3320,10 @@ static int __arm_smmu_domain_set_attr2(struct iommu_domain *domain,
+ 		if (early_map) {
+ 			set_bit(DOMAIN_ATTR_EARLY_MAP, smmu_domain->attributes);
+ 		} else {
+-			if (smmu_domain->smmu)
++			/* R73: an identity/bypass domain has no context bank to enable */
++			if (smmu_domain->smmu &&
++			    smmu_domain->stage != ARM_SMMU_DOMAIN_BYPASS &&
++			    domain->type != IOMMU_DOMAIN_IDENTITY)
+ 				ret = arm_smmu_enable_s1_translations(
+ 								smmu_domain);
+ 
+@@ -3211,6 +3410,55 @@ static void arm_smmu_get_resv_regions(struct device *dev,
+ 	qcom_iommu_generate_resv_regions(dev, head);
+ }
+ 
++static char *handoff_takeover_devs;
++module_param(handoff_takeover_devs, charp, 0444);
++MODULE_PARM_DESC(handoff_takeover_devs, "Kernel handoff only: comma separated dev_name substrings of adopted masters that get a normal default domain on their pinned bank instead of identity.");
++static atomic_t handoff_takeover_cnt = ATOMIC_INIT(0);
++static int handoff_takeover_get(char *buf, const struct kernel_param *kp)
++{
++	return sprintf(buf, "%d\n", atomic_read(&handoff_takeover_cnt));
++}
++static const struct kernel_param_ops handoff_takeover_ops = {
++	.get = handoff_takeover_get,
++};
++module_param_cb(handoff_takeover_count, &handoff_takeover_ops, NULL, 0444);
++
++static char *handoff_reuse_cb_devs;
++module_param(handoff_reuse_cb_devs, charp, 0444);
++MODULE_PARM_DESC(handoff_reuse_cb_devs, "Kernel handoff only: comma separated dev_name substrings of adopted masters that keep the identity default domain but reuse their pinned bank when a domain is attached later.");
++
++static bool arm_smmu_handoff_dev_listed(const char *list, struct device *dev)
++{
++	const char *p = list, *name = dev_name(dev);
++	char tok[64];
++
++	if (!handoff_adopt || !p || !name)
++		return false;
++	while (*p) {
++		const char *e = strchrnul(p, ',');
++		size_t n = e - p;
++
++		if (n && n < sizeof(tok)) {
++			memcpy(tok, p, n);
++			tok[n] = 0;
++			if (strstr(name, tok))
++				return true;
++		}
++		p = *e ? e + 1 : e;
++	}
++	return false;
++}
++
++static bool arm_smmu_handoff_takeover_dev(struct device *dev)
++{
++	return arm_smmu_handoff_dev_listed(handoff_takeover_devs, dev);
++}
++
++static bool arm_smmu_handoff_reuse_cb_dev(struct device *dev)
++{
++	return arm_smmu_handoff_dev_listed(handoff_reuse_cb_devs, dev);
++}
++
+ static int arm_smmu_def_domain_type(struct device *dev)
+ {
+ 	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
+@@ -3219,6 +3467,46 @@ static int arm_smmu_def_domain_type(struct device *dev)
+ 	if (!cfg)
+ 		return 0;
+ 
++	/*
++	 * Kernel handoff: an adopted translating stream whose bank this kernel is
++	 * about to reconfigure must not get a DMA default domain, because
++	 * __arm_smmu_alloc_cb would hand back the pinned bank and the DMA domain
++	 * would then map through fresh page tables the device is not using.
++	 * UNMANAGED leaves the DMA path on dma-direct (physical addresses), which
++	 * matches the S1-bypass configuration applied in setup_default_domain.
++	 */
++	if (arm_smmu_handoff_s1_bypass_master(dev)) {
++		atomic_inc(&handoff_s1_bypass_devs);
++		dev_info(dev, "handoff: adopted stream gets unmanaged S1-bypass default domain\n");
++		return IOMMU_DOMAIN_UNMANAGED;
++	}
++
++	/*
++	 * Kernel handoff: a master whose stream mapping was adopted is still
++	 * translating through the previous kernel's context bank. A DMA
++	 * default domain would reuse that pinned bank (__arm_smmu_alloc_cb)
++	 * and rewrite it with empty page tables while the master is mid-DMA.
++	 * An identity domain leaves the adopted S2CR and context bank alone
++	 * (arm_smmu_domain_add_master skips pinned entries for bypass).
++	 */
++	if (arm_smmu_handoff_takeover_dev(dev)) {
++		atomic_inc(&handoff_takeover_cnt);
++		dev_info(dev, "handoff: adopted stream taken over, normal default domain on its pinned bank\n");
++	} else if (handoff_adopt) {
++		struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
++		int i, idx;
++
++		if (fwspec) {
++			for_each_cfg_sme(cfg, fwspec, i, idx) {
++				if (cfg->smmu->s2crs[idx].pinned) {
++					atomic_inc(&handoff_identity_devs);
++					dev_info(dev, "handoff: stream adopted, identity default domain\n");
++					return IOMMU_DOMAIN_IDENTITY;
++				}
++			}
++		}
++	}
++
+ 	impl = cfg->smmu->impl;
+ 	if (impl && impl->def_domain_type)
+ 		return impl->def_domain_type(dev);
+@@ -3342,6 +3630,25 @@ static struct qcom_iommu_ops arm_smmu_ops = {
+ 	}
+ };
+ 
++/*
++ * A context bank still serving a stream adopted from the previous kernel and
++ * not yet claimed by a domain of this kernel. Once a domain owns it
++ * (cbs[].cfg set), the normal write restores this kernel's configuration,
++ * which a resume after power loss relies on.
++ */
++static bool arm_smmu_cb_adopted(struct arm_smmu_device *smmu, int cbndx)
++{
++	int i;
++
++	if (!handoff_adopt || smmu->cbs[cbndx].cfg)
++		return false;
++	for (i = 0; i < smmu->num_mapping_groups; ++i)
++		if (smmu->s2crs[i].pinned && smmu->s2crs[i].cb_handoff &&
++		    smmu->s2crs[i].cbndx == cbndx)
++			return true;
++	return false;
++}
++
+ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
+ {
+ 	int i;
+@@ -3355,11 +3662,22 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
+ 	 * Reset stream mapping groups: Initial values mark all SMRn as
+ 	 * invalid and all S2CRn as bypass unless overridden.
+ 	 */
+-	for (i = 0; i < smmu->num_mapping_groups; ++i)
++	for (i = 0; i < smmu->num_mapping_groups; ++i) {
++		/*
++		 * Adopted entries no master of this kernel has claimed yet keep
++		 * the previous kernel's exact register values; rewriting them
++		 * from the decoded fields would drop attributes we do not track.
++		 */
++		if (handoff_adopt && smmu->s2crs[i].pinned &&
++		    !smmu->s2crs[i].count)
++			continue;
+ 		arm_smmu_write_sme(smmu, i);
++	}
+ 
+ 	/* Make sure all context banks are disabled and clear CB_FSR  */
+ 	for (i = 0; i < smmu->num_context_banks; ++i) {
++		if (arm_smmu_cb_adopted(smmu, i))
++			continue;
+ 		arm_smmu_write_context_bank(smmu, i);
+ 		arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_FSR, ARM_SMMU_FSR_FAULT);
+ 	}
+@@ -3379,10 +3697,13 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
+ 
+ 	/* Enable client access, handling unmatched streams as appropriate */
+ 	reg &= ~ARM_SMMU_sCR0_CLIENTPD;
+-	if (disable_bypass)
+-		reg |= ARM_SMMU_sCR0_USFCFG;
+-	else
+-		reg &= ~ARM_SMMU_sCR0_USFCFG;
++	/* In handoff, unmatched streams keep the previous kernel's policy. */
++	if (!handoff_adopt) {
++		if (disable_bypass)
++			reg |= ARM_SMMU_sCR0_USFCFG;
++		else
++			reg &= ~ARM_SMMU_sCR0_USFCFG;
++	}
+ 
+ 	/* Disable forced broadcasting */
+ 	reg &= ~ARM_SMMU_sCR0_FB;
+@@ -3428,6 +3749,81 @@ static int arm_smmu_id_size_to_bits(int size)
+ 	}
+ }
+ 
++/* R73z49: see kbuild/patch_smmu_fault_stale.py */
++static bool handoff_fault_stale;
++module_param(handoff_fault_stale, bool, 0444);
++MODULE_PARM_DESC(handoff_fault_stale, "Kernel handoff only: set adopted translating S2CRs to FAULT until this kernel claims them.");
++static char *handoff_fault_stale_smmu = "apps-smmu";
++module_param(handoff_fault_stale_smmu, charp, 0444);
++static unsigned int handoff_keep_sids[16];
++static unsigned int handoff_nr_keep_sids;
++module_param_array(handoff_keep_sids, uint, &handoff_nr_keep_sids, 0444);
++static unsigned int handoff_fault_sids[32];
++static unsigned int handoff_nr_fault_sids;
++module_param_array(handoff_fault_sids, uint, &handoff_nr_fault_sids, 0444);
++MODULE_PARM_DESC(handoff_fault_sids, "Kernel handoff only: if set, handoff_fault_stale faults only these adopted stream IDs.");
++static int handoff_faulted_cnt;
++module_param(handoff_faulted_cnt, int, 0444);
++
++static bool arm_smmu_handoff_sid_in(const unsigned int *l, unsigned int n, u16 id)
++{
++	unsigned int k;
++
++	for (k = 0; k < n; k++)
++		if (l[k] == id)
++			return true;
++	return false;
++}
++
++static void arm_smmu_handoff_stale_one(struct arm_smmu_device *smmu, u32 i)
++{
++	struct arm_smmu_s2cr *s2cr = &smmu->s2crs[i];
++	u16 id = smmu->smrs[i].id, mask = smmu->smrs[i].mask;
++	const char *why = "logged";
++	bool fault = false;
++
++	if (s2cr->type == S2CR_TYPE_TRANS) {
++		int cb = s2cr->cbndx;
++		u32 sctlr = arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_SCTLR);
++		u32 fsr = arm_smmu_cb_read(smmu, cb, ARM_SMMU_CB_FSR);
++		u64 far = arm_smmu_cb_readq(smmu, cb, ARM_SMMU_CB_FAR);
++		u64 ttbr0 = arm_smmu_cb_readq(smmu, cb, ARM_SMMU_CB_TTBR0);
++
++		if (handoff_fault_stale && handoff_fault_stale_smmu &&
++		    strstr(dev_name(smmu->dev), handoff_fault_stale_smmu)) {
++			if (arm_smmu_handoff_sid_in(handoff_s1_bypass_sids, handoff_nr_s1_bypass_sids, id) ||
++			    arm_smmu_handoff_sid_in(handoff_bypass_sids, handoff_nr_bypass_sids, id) ||
++			    arm_smmu_handoff_sid_in(handoff_keep_sids, handoff_nr_keep_sids, id)) {
++				why = "kept";
++			} else if (handoff_nr_fault_sids &&
++				   !arm_smmu_handoff_sid_in(handoff_fault_sids, handoff_nr_fault_sids, id)) {
++				why = "unlisted";
++			} else if (!(sctlr & ARM_SMMU_SCTLR_M)) {
++				why = "kept-s1off";
++			} else {
++				why = "FAULTED";
++				fault = true;
++			}
++		}
++		dev_info(smmu->dev,
++			 "handoff: stale idx %u sid 0x%x mask 0x%x cb %d sctlr 0x%x fsr 0x%x far 0x%llx ttbr0 0x%llx %s\n",
++			 i, id, mask, cb, sctlr, fsr, far, ttbr0, why);
++	} else {
++		dev_info(smmu->dev, "handoff: adopted idx %u sid 0x%x mask 0x%x type %d\n",
++			 i, id, mask, s2cr->type);
++	}
++
++	if (fault) {
++		u32 reg = FIELD_PREP(ARM_SMMU_S2CR_TYPE, S2CR_TYPE_FAULT);
++
++		if (smmu->features & ARM_SMMU_FEAT_EXIDS)
++			reg |= ARM_SMMU_S2CR_EXIDVALID;
++		arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_S2CR(i), reg);
++		s2cr->type = S2CR_TYPE_FAULT;
++		handoff_faulted_cnt++;
++	}
++}
++
+ static int arm_smmu_handoff_cbs(struct arm_smmu_device *smmu)
+ {
+ 	u32 i, smr, s2cr;
+@@ -3437,19 +3833,24 @@ static int arm_smmu_handoff_cbs(struct arm_smmu_device *smmu)
+ 	int num_handoff_smrs;
+ 	const __be32 *cell;
+ 
+-	cell = of_get_property(smmu->dev->of_node, "qcom,handoff-smrs", NULL);
+-	if (!cell)
+-		return 0;
++	int adopted = 0, kept_cbs = 0;
++	bool matched;
+ 
+-	num_handoff_smrs = of_property_count_elems_of_size(smmu->dev->of_node,
+-					"qcom,handoff-smrs", sizeof(u32) * 2);
++	cell = of_get_property(smmu->dev->of_node, "qcom,handoff-smrs", NULL);
++	num_handoff_smrs = cell ? of_property_count_elems_of_size(smmu->dev->of_node,
++					"qcom,handoff-smrs", sizeof(u32) * 2) : 0;
+ 	if (num_handoff_smrs < 0)
++		num_handoff_smrs = 0;
++	if (!num_handoff_smrs && !handoff_adopt)
+ 		return 0;
+ 
+-	handoff_smrs = kcalloc(num_handoff_smrs, sizeof(*handoff_smrs),
+-			       GFP_KERNEL);
+-	if (!handoff_smrs)
+-		return -ENOMEM;
++	handoff_smrs = NULL;
++	if (num_handoff_smrs) {
++		handoff_smrs = kcalloc(num_handoff_smrs, sizeof(*handoff_smrs),
++				       GFP_KERNEL);
++		if (!handoff_smrs)
++			return -ENOMEM;
++	}
+ 
+ 	for (i = 0; i < num_handoff_smrs; i++) {
+ 		handoff_smrs[i].id = of_read_number(cell++, 1);
+@@ -3487,6 +3888,7 @@ static int arm_smmu_handoff_cbs(struct arm_smmu_device *smmu)
+ 			smrs.state = SMR_PROGRAMMED;
+ 		}
+ 
++		matched = false;
+ 		for (index = 0; index < num_handoff_smrs; index++) {
+ 
+ 			if (!handoff_smrs[index].valid)
+@@ -3498,21 +3900,8 @@ static int arm_smmu_handoff_cbs(struct arm_smmu_device *smmu)
+ 				dev_dbg(smmu->dev,
+ 					"handoff-smrs match idx %d, id, 0x%x, mask 0x%x\n",
+ 					i, smrs.id, smrs.mask);
+-
+-				s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(i));
+-
+-				smmu->smrs[i] = smrs;
+-
+-				smmu->s2crs[i].group = NULL;
+-				smmu->s2crs[i].count = 0;
+-				smmu->s2crs[i].type = FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr);
+-				smmu->s2crs[i].privcfg = FIELD_GET(ARM_SMMU_S2CR_PRIVCFG, s2cr);
+-				smmu->s2crs[i].cbndx = FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr);
+-
+-				smmu->s2crs[i].pinned = true;
+-				bitmap_set(smmu->context_map, smmu->s2crs[i].cbndx, 1);
+ 				handoff_smrs[index].valid = false;
+-
++				matched = true;
+ 				break;
+ 
+ 			} else {
+@@ -3521,10 +3910,52 @@ static int arm_smmu_handoff_cbs(struct arm_smmu_device *smmu)
+ 					i, smrs.id, smrs.mask);
+ 			}
+ 		}
++
++		if (!matched && !handoff_adopt)
++			continue;
++
++		s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(i));
++
++		smmu->smrs[i] = smrs;
++
++		smmu->s2crs[i].group = NULL;
++		smmu->s2crs[i].count = 0;
++		smmu->s2crs[i].type = FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr);
++		smmu->s2crs[i].privcfg = FIELD_GET(ARM_SMMU_S2CR_PRIVCFG, s2cr);
++		smmu->s2crs[i].cbndx = FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr);
++
++		smmu->s2crs[i].pinned = true;
++		if (handoff_adopt) {
++			/*
++			 * Only a translating entry owns a context bank; for
++			 * BYPASS/FAULT the CBNDX field is not meaningful.
++			 */
++			smmu->s2crs[i].cb_handoff =
++				smmu->s2crs[i].type == S2CR_TYPE_TRANS;
++			adopted++;
++			if (smmu->s2crs[i].cb_handoff) {
++				if (!test_bit(smmu->s2crs[i].cbndx, smmu->context_map))
++					kept_cbs++;
++				bitmap_set(smmu->context_map, smmu->s2crs[i].cbndx, 1);
++			}
++			arm_smmu_handoff_stale_one(smmu, i);
++		} else {
++			bitmap_set(smmu->context_map, smmu->s2crs[i].cbndx, 1);
++		}
+ 	}
+ 
+ 	kfree(handoff_smrs);
+ 
++	if (handoff_adopt) {
++		WRITE_ONCE(handoff_adopted, adopted);
++		dev_info(smmu->dev,
++			 "handoff: adopted %d live stream mappings, %d context banks left untouched\n",
++			 adopted, kept_cbs);
++		if (handoff_faulted_cnt)
++			dev_info(smmu->dev, "handoff: %d stale translating streams set to FAULT\n",
++				 handoff_faulted_cnt);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -4025,6 +4456,7 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
+ 	smmu = arm_smmu_impl_init(smmu);
+ 	if (IS_ERR(smmu))
+ 		return PTR_ERR(smmu);
++	ARM_SMMU_HANDOFF_STOP(1);
+ 
+ 	num_irqs = 0;
+ 	while ((res = platform_get_resource(pdev, IORESOURCE_IRQ, num_irqs))) {
+@@ -4059,6 +4491,7 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
+ 	smmu->pwr = arm_smmu_init_power_resources(dev);
+ 	if (IS_ERR(smmu->pwr))
+ 		return PTR_ERR(smmu->pwr);
++	ARM_SMMU_HANDOFF_STOP(5);
+ 
+ 	/*
+ 	 * We can't use arm_smmu_rpm_get() because pm-runtime isn't
+@@ -4067,6 +4500,7 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
+ 	err = arm_smmu_power_on(smmu->pwr);
+ 	if (err)
+ 		return err;
++	ARM_SMMU_HANDOFF_STOP(2);
+ 
+ 	err = arm_smmu_device_cfg_probe(smmu);
+ 	if (err)
+@@ -4123,6 +4557,7 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
+ 		goto out_power_off;
+ 	}
+ 
++	ARM_SMMU_HANDOFF_STOP(3);
+ 	iommu_device_set_ops(&smmu->iommu, &arm_smmu_ops.iommu_ops);
+ 	iommu_device_set_fwnode(&smmu->iommu, dev->fwnode);
+ 
+@@ -4136,6 +4571,7 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
+ 	arm_smmu_device_reset(smmu);
+ 	arm_smmu_test_smr_masks(smmu);
+ 	arm_smmu_interrupt_selftest(smmu);
++	ARM_SMMU_HANDOFF_STOP(4);
+ 
+ 	/*
+ 	 * We want to avoid touching dev->power.lock in fastpaths unless
+diff --git a/drivers/mailbox/msm_qmp.c b/drivers/mailbox/msm_qmp.c
+index 5f88caf..a498f74 100644
+--- a/drivers/mailbox/msm_qmp.c
++++ b/drivers/mailbox/msm_qmp.c
+@@ -541,6 +541,83 @@ static irqreturn_t qmp_irq_handler(int irq, void *priv)
+  * __qmp_rx_worker() - Handle incoming messages from remote processor.
+  * @mbox:	mailbox device that received notification.
+  */
++static bool qmp_handoff_adopt = true;
++module_param_named(handoff_adopt, qmp_handoff_adopt, bool, 0644);
++MODULE_PARM_DESC(handoff_adopt, "Adopt a QMP link negotiated by the previous kernel");
++static char *qmp_handoff_adopt_edges = "tme";
++module_param_named(handoff_adopt_edges, qmp_handoff_adopt_edges, charp, 0444);
++MODULE_PARM_DESC(handoff_adopt_edges, "Comma separated edge labels eligible for adoption");
++
++static bool qmp_handoff_edge_match(const char *name)
++{
++	const char *p = qmp_handoff_adopt_edges;
++	size_t n;
++
++	if (!name || !p)
++		return false;
++	n = strlen(name);
++	while (*p) {
++		const char *e = strchrnul(p, ',');
++
++		if ((size_t)(e - p) == n && !strncmp(p, name, n))
++			return true;
++		p = *e ? e + 1 : e;
++	}
++	return false;
++}
++
++/* Called with state_lock held in LINK_DISCONNECTED. Returns true if adopted. */
++static bool qmp_handoff_try_adopt(struct qmp_mbox *mbox, const struct mbox_desc *desc)
++{
++	struct qmp_device *mdev = mbox->mdev;
++	bool ch_live;
++	u32 stale;
++
++	pr_warn("R73_QMP %s desc magic=%#x ver=%u feat=%#x ucore link=%#x/%#x ch=%#x/%#x mbox=%u@%#x mcore link=%#x/%#x ch=%#x/%#x mbox=%u@%#x\n",
++		mdev->name ? mdev->name : "?", desc->magic, desc->version, desc->features,
++		desc->ucore.link_state, desc->ucore.link_state_ack,
++		desc->ucore.ch_state, desc->ucore.ch_state_ack,
++		desc->ucore.mailbox_size, desc->ucore.mailbox_offset,
++		desc->mcore.link_state, desc->mcore.link_state_ack,
++		desc->mcore.ch_state, desc->mcore.ch_state_ack,
++		desc->mcore.mailbox_size, desc->mcore.mailbox_offset);
++	if (!qmp_handoff_adopt || !qmp_handoff_edge_match(mdev->name))
++		return false;
++	if (desc->ucore.link_state != QMP_MBOX_LINK_UP ||
++	    desc->ucore.link_state_ack != QMP_MBOX_LINK_UP ||
++	    desc->mcore.link_state != QMP_MBOX_LINK_UP ||
++	    desc->mcore.link_state_ack != QMP_MBOX_LINK_UP ||
++	    !desc->ucore.mailbox_size || !desc->mcore.mailbox_size)
++		return false;
++
++	mbox->version.version = desc->version;
++	mbox->version.features = desc->features;
++	mbox->mcore_mbox_size = desc->mcore.mailbox_size;
++	mbox->mcore_mbox_offset = desc->mcore.mailbox_offset;
++	mbox->rx_pkt.data = kzalloc(desc->ucore.mailbox_size, GFP_KERNEL);
++	if (!mbox->rx_pkt.data)
++		return false;
++
++	stale = ioread32(mbox->desc + desc->ucore.mailbox_offset);
++	if (stale) {
++		/* A reply addressed to the previous kernel: consume and drop it. */
++		iowrite32(0, mbox->desc + desc->ucore.mailbox_offset);
++		send_irq(mdev);
++	}
++	ch_live = desc->ucore.ch_state == QMP_MBOX_CH_CONNECTED &&
++		  desc->ucore.ch_state_ack == QMP_MBOX_CH_CONNECTED &&
++		  desc->mcore.ch_state == QMP_MBOX_CH_CONNECTED &&
++		  desc->mcore.ch_state_ack == QMP_MBOX_CH_CONNECTED;
++	mbox->local_state = ch_live ? CHANNEL_CONNECTED : LINK_CONNECTED;
++	complete_all(&mbox->link_complete);
++	if (ch_live)
++		complete_all(&mbox->ch_complete);
++	pr_warn("R73_QMP %s handoff: adopted live link, channel %s, stale_rx_len=%u tx_len=%u\n",
++		mdev->name, ch_live ? "connected" : "not connected", stale,
++		ioread32(mbox->desc + desc->mcore.mailbox_offset));
++	return true;
++}
++
+ static void __qmp_rx_worker(struct qmp_mbox *mbox)
+ {
+ 	u32 msg_len, idx;
+@@ -555,6 +632,8 @@ static void __qmp_rx_worker(struct qmp_mbox *mbox)
+ 	mutex_lock(&mbox->state_lock);
+ 	switch (mbox->local_state) {
+ 	case LINK_DISCONNECTED:
++		if (qmp_handoff_try_adopt(mbox, &desc))
++			break;
+ 		mbox->version.version = desc.version;
+ 		mbox->version.features = desc.features;
+ 		set_ucore_link_ack(mbox, desc.ucore.link_state);
+diff --git a/drivers/of/of_reserved_mem.c b/drivers/of/of_reserved_mem.c
+index 6c95bbd..921d13a 100644
+--- a/drivers/of/of_reserved_mem.c
++++ b/drivers/of/of_reserved_mem.c
+@@ -22,7 +22,11 @@
+ #include <linux/slab.h>
+ #include <linux/memblock.h>
+ 
+-#define MAX_RESERVED_REGIONS	64
++/*
++ * Quest kexec currently needs 82 entries: 48 base regions plus secure no-map
++ * ranges. Allow the loader's full 128 added ranges without early allocations.
++ */
++#define MAX_RESERVED_REGIONS	256
+ static struct reserved_mem reserved_mem[MAX_RESERVED_REGIONS];
+ static int reserved_mem_count;
+ 
+@@ -269,6 +273,21 @@ void __init fdt_init_reserved_mem(void)
+ 			err = __reserved_mem_alloc_size(node, rmem->name,
+ 						 &rmem->base, &rmem->size);
+ 		if (err == 0) {
++			/*
++			 * Reusable pools must fit in one mapped RAM region.
++			 * A no-map overlap can split or remove their memory.
++			 * Skip all initializers and keep the reservation: the
++			 * normal error path below would release it.
++			 */
++			if (of_flat_dt_is_compatible(node, "shared-dma-pool") &&
++			    of_get_flat_dt_prop(node, "reusable", NULL) &&
++			    (!memblock_is_region_memory(rmem->base, rmem->size) ||
++			     !memblock_is_map_memory(rmem->base))) {
++				pr_warn("skipping reusable pool %s at %pa size %pa: not fully mapped RAM; keeping reserved\n",
++					rmem->name, &rmem->base, &rmem->size);
++				continue;
++			}
++
+ 			err = __reserved_mem_init_node(rmem);
+ 			if (err != 0 && err != -ENOENT) {
+ 				pr_info("node %s compatible matching fail\n",
+diff --git a/drivers/power/reset/qcom-reboot-reason.c b/drivers/power/reset/qcom-reboot-reason.c
+index 71ce911..585ef9d 100644
+--- a/drivers/power/reset/qcom-reboot-reason.c
++++ b/drivers/power/reset/qcom-reboot-reason.c
+@@ -8,11 +8,33 @@
+ #include <linux/io.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/mm.h>
++#include <linux/vmalloc.h>
++#include <asm/cputype.h>
+ #include <linux/module.h>
+ #include <linux/reboot.h>
+ #include <linux/pm.h>
+ #include <linux/of_address.h>
+ #include <linux/nvmem-consumer.h>
++#include <linux/fdtable.h>
++#include <linux/pid.h>
++#include <linux/pid_namespace.h>
++#include <linux/sched/task.h>
++#include <linux/delay.h>
++#include <linux/sched.h>
++#include <linux/device.h>
++#include <linux/kdebug.h>
++#include <linux/ptrace.h>
++#include <linux/kthread.h>
++#include <linux/cpu.h>
++#include <linux/timer.h>
++#include <linux/percpu.h>
++#include <linux/irq.h>
++#include <linux/irqdesc.h>
++#include <linux/interrupt.h>
++#include <linux/kernel_stat.h>
++#include <linux/slab.h>
++#include <linux/timekeeping.h>
+ 
+ struct qcom_reboot_reason {
+ 	struct device *dev;
+@@ -40,6 +62,381 @@ static struct poweroff_reason reasons[] = {
+ 	{}
+ };
+ 
++static bool handoff_safe_reboot = true;
++module_param(handoff_safe_reboot, bool, 0444);
++MODULE_PARM_DESC(handoff_safe_reboot, "R73 handoff: every reboot/halt/power-off becomes a plain restart, no reason recorded");
++
++/* pmk8550 SDAM the observer also writes; bytes 72..95 are cleared before exec */
++#define R73_SDAM_OF_PATH "/soc/qcom,spmi@c42d000/qcom,pmk8550@0/sdam@8500"
++#define R73_CRUMB_OFF 72
++static struct nvmem_device *r73_sdam;
++
++static void r73_sdam_lookup(void)
++{
++	struct device_node *np;
++	struct nvmem_device *nv;
++
++	if (r73_sdam)
++		return;
++	np = of_find_node_by_path(R73_SDAM_OF_PATH);
++	if (!np) {
++		pr_warn("R73_SAFE_REBOOT breadcrumb: sdam node missing\n");
++		return;
++	}
++	nv = nvmem_device_find(np, device_match_of_node);
++	of_node_put(np);
++	if (IS_ERR_OR_NULL(nv)) {
++		pr_warn("R73_SAFE_REBOOT breadcrumb: sdam lookup failed %ld\n", PTR_ERR(nv));
++		return;
++	}
++	r73_sdam = nv;
++	pr_warn("R73_SAFE_REBOOT breadcrumb: sdam ready\n");
++}
++
++static bool r73_final;	/* a reboot/panic/die crumb was written: heartbeat stops */
++
++static void r73_crumb(const char *tag, const char *a, const char *b)
++{
++	char buf[24];
++	int i;
++
++	WRITE_ONCE(r73_final, true);
++
++	if (!r73_sdam)
++		r73_sdam_lookup();	/* SDAM may register after this module */
++	if (!r73_sdam)
++		return;
++	memset(buf, 0, sizeof(buf));
++	snprintf(buf, sizeof(buf), "%s %s %s", tag, a ? a : "", b ? b : "");
++	for (i = 0; i < 3; i++)
++		nvmem_device_write(r73_sdam, R73_CRUMB_OFF + 8 * i, 8, buf + 8 * i);
++}
++
++static bool r73_die_seen;
++
++static void r73_crumb_at(unsigned int off, const char *text)
++{
++	char buf[24];
++	int i;
++
++	if (!r73_sdam)
++		r73_sdam_lookup();
++	if (!r73_sdam)
++		return;
++	memset(buf, 0, sizeof(buf));
++	strscpy(buf, text, sizeof(buf));
++	for (i = 0; i < 3; i++)
++		nvmem_device_write(r73_sdam, off + 8 * i, 8, buf + 8 * i);
++}
++
++static bool r73_word(unsigned long va, u32 *out)
++{
++	struct page *pg;
++
++	if (va & 3)
++		return false;
++	if (is_vmalloc_addr((void *)va) || (va >= MODULES_VADDR && va < MODULES_END)) {
++		pg = vmalloc_to_page((void *)va);
++		if (!pg || !pfn_valid(page_to_pfn(pg)))
++			return false;
++		*out = *(u32 *)(page_address(pg) + offset_in_page(va));
++		return true;
++	}
++	return false;
++}
++
++static void r73_code_dump(const char *what, unsigned long va)
++{
++	u32 w[8];
++	int i, n = 0;
++	u64 par;
++
++	va &= ~3UL;
++	for (i = 0; i < 8; i++) {
++		w[i] = 0;
++		if (r73_word(va + 4 * i, &w[i]))
++			n++;
++	}
++	asm volatile("at s1e1r, %1\n isb\n mrs %0, par_el1" : "=r" (par) : "r" (va));
++	pr_emerg("R73_CODE %s %pS n=%d par=%llx pt=%lx: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++		 what, (void *)va, n, par,
++		 n ? (unsigned long)page_to_phys(vmalloc_to_page((void *)va)) : 0UL,
++		 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++}
++
++static void r73_oops_detail(struct pt_regs *regs)
++{
++	unsigned long pc = instruction_pointer(regs), lr = regs->regs[30], tgt;
++	u32 bl;
++	int i;
++
++	for (i = 0; i < 30; i += 5)
++		pr_emerg("R73_REGS x%d: %llx %llx %llx %llx %llx\n", i, regs->regs[i], regs->regs[i + 1],
++			 regs->regs[i + 2], regs->regs[i + 3], regs->regs[i + 4]);
++	pr_emerg("R73_REGS sp=%llx pstate=%llx ctr=%llx midr=%llx\n", regs->sp, regs->pstate,
++		 (u64)read_cpuid_cachetype(), (u64)read_cpuid_id());
++	r73_code_dump("pc-16", pc - 16);
++	r73_code_dump("pc_page", pc & PAGE_MASK);
++	r73_code_dump("pc_page-32", (pc & PAGE_MASK) - 32);
++	r73_code_dump("lr-16", lr - 16);
++	if (r73_word(lr - 4, &bl) && (bl >> 26) == 0x25) {
++		tgt = lr - 4 + ((long)sign_extend64(bl & 0x3ffffff, 25) << 2);
++		r73_code_dump("bl_target", tgt);
++		r73_code_dump("bl_target_page", tgt & PAGE_MASK);
++	}
++}
++
++static int r73_die_notify(struct notifier_block *nb, unsigned long val, void *data)
++{
++	struct die_args *args = data;
++	struct pt_regs *regs = args ? args->regs : NULL;
++	char comm[TASK_COMM_LEN];
++	char t[64];
++
++	if (val != DIE_OOPS || !regs || r73_die_seen)
++		return NOTIFY_DONE;
++	r73_die_seen = true;
++	WRITE_ONCE(r73_final, true);
++	get_task_comm(comm, current);
++	pr_emerg("R73_OOPS str=%s pc=%pS lr=%pS comm=%s pid=%d cpu=%d\n",
++		 args->str ? args->str : "", (void *)instruction_pointer(regs),
++		 (void *)regs->regs[30], comm, task_pid_nr(current), raw_smp_processor_id());
++	snprintf(t, sizeof(t), "%pS", (void *)instruction_pointer(regs));
++	r73_crumb_at(R73_CRUMB_OFF, t);
++	snprintf(t, sizeof(t), "%s %pS", comm, (void *)regs->regs[30]);
++	r73_crumb_at(104, t);
++	r73_oops_detail(regs);
++	dump_stack();
++	mdelay(2000);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block r73_die_nb = {
++	.notifier_call = r73_die_notify,
++	.priority = INT_MAX,
++};
++
++static int r73_safe_reboot_notify(struct notifier_block *nb, unsigned long event, void *data)
++{
++	const char *cmd = data;
++	char who[TASK_COMM_LEN];
++
++	get_task_comm(who, current);
++	pr_emerg("R73_SAFE_REBOOT event=%lu cmd=%s by=%s pid=%d: plain restart in 1.5s, no reason recorded\n",
++		 event, cmd ? cmd : "(null)", who, task_pid_nr(current));
++	r73_crumb(event == SYS_RESTART ? "RB" : (event == SYS_HALT ? "RH" : "RO"), who, cmd);
++	dump_stack();
++	msleep(1500);
++	emergency_restart();
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block r73_safe_reboot_nb = {
++	.notifier_call = r73_safe_reboot_notify,
++	.priority = INT_MAX,
++};
++
++/* ---- R73 heartbeat (see patch_reboot_reason_hb.py) ---- */
++static unsigned int r73_hb_ms = 100;
++module_param_named(hb_ms, r73_hb_ms, uint, 0444);
++MODULE_PARM_DESC(hb_ms, "R73 handoff: SDAM heartbeat period in ms (0 disables)");
++#define R73_HB_OFF 96
++static DEFINE_PER_CPU(struct timer_list, r73_hb_timer);
++static DEFINE_PER_CPU(unsigned long, r73_hb_stamp);
++static struct task_struct *r73_hb_task;
++static unsigned int *r73_hb_prev;
++static unsigned int r73_hb_nr;
++
++static void r73_hb_tick(struct timer_list *t)
++{
++	__this_cpu_write(r73_hb_stamp, jiffies);
++	mod_timer(t, jiffies + msecs_to_jiffies(100));
++}
++
++static void r73_hb_name(unsigned int irq, char *out, size_t len)
++{
++	struct irq_desc *desc = irq_to_desc(irq);
++	unsigned long flags;
++	const char *n = NULL;
++	size_t i;
++
++	memset(out, 0, len);
++	if (!desc) {
++		strscpy(out, "-", len);
++		return;
++	}
++	raw_spin_lock_irqsave(&desc->lock, flags);
++	if (desc->action && desc->action->name)
++		n = desc->action->name;
++	if (n)
++		strscpy(out, n, len);
++	else
++		snprintf(out, len, "irq%u", irq);
++	raw_spin_unlock_irqrestore(&desc->lock, flags);
++	for (i = 0; i < len && out[i]; i++)
++		if (out[i] == ' ')
++			out[i] = '_';
++}
++
++static int r73_hb_fn(void *unused)
++{
++	unsigned int last_mask = 0xffffffffu, last_storm = ~0u;
++	bool first = true;
++
++	while (!kthread_should_stop()) {
++		unsigned long now;
++		unsigned int mask = 0, best = 0, bi = 0, i, cpu;
++		u64 up;
++		char name[16], buf[32];
++
++		schedule_timeout_interruptible(msecs_to_jiffies(r73_hb_ms));
++		if (READ_ONCE(r73_final))
++			continue;
++		now = jiffies;
++		for_each_online_cpu(cpu) {
++			if (cpu < 8 && time_before(now, per_cpu(r73_hb_stamp, cpu) + HZ))
++				mask |= 1u << cpu;
++		}
++		for (i = 0; i < r73_hb_nr; i++) {
++			unsigned int c, d;
++
++			if (!irq_to_desc(i))
++				continue;
++			c = kstat_irqs_usr(i);
++			d = c - r73_hb_prev[i];
++			r73_hb_prev[i] = c;
++			if (!first && d > best) {
++				best = d;
++				bi = i;
++			}
++		}
++		first = false;
++		r73_hb_name(bi, name, 9);
++		up = div_u64(ktime_get_boottime_ns(), 10000000ULL);
++		memset(buf, 0, sizeof(buf));
++		snprintf(buf, 25, "%05u %02x %-8.8s%06u", (unsigned int)(up % 100000),
++			 mask & 0xff, name, min(best, 999999u));
++		if (!r73_sdam)
++			r73_sdam_lookup();
++		if (r73_sdam && !READ_ONCE(r73_final)) {
++			for (i = 0; i < 3; i++)
++				nvmem_device_write(r73_sdam, R73_HB_OFF + 8 * i, 8, buf + 8 * i);
++		}
++		if (mask != last_mask) {
++			pr_warn("R73_HB alive %02x -> %02x\n", last_mask & 0xff, mask);
++			last_mask = mask;
++		}
++		if (best >= 2000 && bi != last_storm) {
++			pr_warn("R73_HB storm irq=%u name=%s n100ms=%u alive=%02x\n", bi, name, best, mask);
++			last_storm = bi;
++		}
++	}
++	return 0;
++}
++
++static void r73_hb_start(void)
++{
++	unsigned int cpu;
++
++	if (!r73_hb_ms)
++		return;
++	r73_hb_nr = nr_irqs;
++	r73_hb_prev = kcalloc(r73_hb_nr, sizeof(*r73_hb_prev), GFP_KERNEL);
++	if (!r73_hb_prev)
++		return;
++	cpus_read_lock();
++	for_each_online_cpu(cpu) {
++		struct timer_list *t = per_cpu_ptr(&r73_hb_timer, cpu);
++
++		per_cpu(r73_hb_stamp, cpu) = jiffies;
++		timer_setup(t, r73_hb_tick, TIMER_PINNED);
++		t->expires = jiffies + msecs_to_jiffies(100);
++		add_timer_on(t, cpu);
++	}
++	cpus_read_unlock();
++	r73_hb_task = kthread_run(r73_hb_fn, NULL, "r73_hb");
++	if (IS_ERR(r73_hb_task))
++		r73_hb_task = NULL;
++	pr_warn("R73_HB started period=%ums irqs=%u task=%d\n", r73_hb_ms, r73_hb_nr, r73_hb_task ? 1 : 0);
++}
++
++static void r73_hb_stop(void)
++{
++	unsigned int cpu;
++
++	if (!r73_hb_prev)
++		return;
++	if (r73_hb_task)
++		kthread_stop(r73_hb_task);
++	for_each_possible_cpu(cpu) {
++		struct timer_list *t = per_cpu_ptr(&r73_hb_timer, cpu);
++
++		if (t->function)
++			del_timer_sync(t);
++	}
++	kfree(r73_hb_prev);
++	r73_hb_prev = NULL;
++}
++
++/* deadman / emergency_restart skip the reboot notifiers: say so in SDAM */
++static int r73_restart_notify(struct notifier_block *nb, unsigned long mode, void *cmd)
++{
++	char who[TASK_COMM_LEN];
++
++	if (READ_ONCE(r73_final))
++		return NOTIFY_DONE;
++	get_task_comm(who, current);
++	r73_crumb("RS", who, NULL);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block r73_restart_nb = {
++	.notifier_call = r73_restart_notify,
++	.priority = 255,
++};
++
++static int r73_init_cloexec_set(const char *val, const struct kernel_param *kp)
++{
++	struct task_struct *t;
++	struct files_struct *files;
++	struct fdtable *fdt;
++	unsigned int fd;
++	int ret;
++
++	ret = kstrtouint(val, 0, &fd);
++	if (ret)
++		return ret;
++	rcu_read_lock();
++	t = pid_task(find_pid_ns(1, &init_pid_ns), PIDTYPE_PID);
++	if (t)
++		get_task_struct(t);
++	rcu_read_unlock();
++	if (!t)
++		return -ESRCH;
++	ret = -EBADF;
++	task_lock(t);
++	files = t->files;
++	if (files) {
++		spin_lock(&files->file_lock);
++		fdt = files_fdtable(files);
++		if (fd < fdt->max_fds && rcu_access_pointer(fdt->fd[fd])) {
++			__set_bit(fd, fdt->close_on_exec);
++			ret = 0;
++		}
++		spin_unlock(&files->file_lock);
++	}
++	task_unlock(t);
++	put_task_struct(t);
++	pr_warn("R73_CLOEXEC pid=1 fd=%u rc=%d\n", fd, ret);
++	return ret;
++}
++
++static const struct kernel_param_ops r73_init_cloexec_ops = {
++	.set = r73_init_cloexec_set,
++};
++module_param_cb(init_cloexec, &r73_init_cloexec_ops, NULL, 0200);
++MODULE_PARM_DESC(init_cloexec, "R73 handoff: mark this fd of PID 1 close-on-exec");
++
+ static int qcom_reboot_reason_reboot(struct notifier_block *this,
+ 				     unsigned long event, void *ptr)
+ {
+@@ -69,6 +466,12 @@ static int qcom_reboot_reason_panic(struct notifier_block *this,
+ 		struct qcom_reboot_reason, panic_nb);
+ 	struct poweroff_reason *reason;
+ 
++	if (handoff_safe_reboot) {
++		if (!r73_die_seen)
++			r73_crumb("PN", ptr, NULL);
++		return NOTIFY_DONE;
++	}
++
+ 	for (reason = reasons; reason->cmd; reason++) {
+ 		if (!strcmp("kernel_panic", reason->cmd)) {
+ 			nvmem_cell_write(reboot->nvmem_cell,
+@@ -133,7 +536,40 @@ static struct platform_driver qcom_reboot_reason_driver = {
+ 	},
+ };
+ 
+-module_platform_driver(qcom_reboot_reason_driver);
++static int __init qcom_reboot_reason_init(void)
++{
++	int ret;
++
++	if (handoff_safe_reboot) {
++		r73_sdam_lookup();
++		register_reboot_notifier(&r73_safe_reboot_nb);
++		register_die_notifier(&r73_die_nb);
++		register_restart_handler(&r73_restart_nb);
++		r73_hb_start();
++		pr_warn("R73_SAFE_REBOOT armed: reboot/halt/power-off become a plain restart\n");
++	}
++	ret = platform_driver_register(&qcom_reboot_reason_driver);
++	if (ret && handoff_safe_reboot) {
++		r73_hb_stop();
++		unregister_restart_handler(&r73_restart_nb);
++		unregister_die_notifier(&r73_die_nb);
++		unregister_reboot_notifier(&r73_safe_reboot_nb);
++	}
++	return ret;
++}
++module_init(qcom_reboot_reason_init);
++
++static void __exit qcom_reboot_reason_exit(void)
++{
++	platform_driver_unregister(&qcom_reboot_reason_driver);
++	if (handoff_safe_reboot) {
++		r73_hb_stop();
++		unregister_restart_handler(&r73_restart_nb);
++		unregister_die_notifier(&r73_die_nb);
++		unregister_reboot_notifier(&r73_safe_reboot_nb);
++	}
++}
++module_exit(qcom_reboot_reason_exit);
+ 
+ MODULE_DESCRIPTION("MSM Reboot Reason Driver");
+ MODULE_LICENSE("GPL v2");
+diff --git a/drivers/regulator/core.c b/drivers/regulator/core.c
+index dc3c67d..7e13a7f 100644
+--- a/drivers/regulator/core.c
++++ b/drivers/regulator/core.c
+@@ -53,6 +53,53 @@ static LIST_HEAD(regulator_supply_alias_list);
+ static LIST_HEAD(regulator_coupler_list);
+ static bool has_full_constraints;
+ 
++/*
++ * QUEST3S handoff adoption mode.
++ *
++ * When this kernel is started by the EL1 kexec loader it ADOPTS a SoC that the
++ * previous (stock) kernel left fully powered and voting on shared RPMh rails.
++ * This kernel knows nothing about those existing votes, and it has almost no
++ * consumers of its own, so every "release an unused rail" code path in the
++ * regulator framework is a request to brown out live hardware (CX/MX/EBI are
++ * the core logic and DDR rails). In adoption mode we must never lower or
++ * disable a rail; we may only raise one.
++ *
++ * Off by default so a cold boot behaves exactly like upstream. The loader sets
++ * regulator_handoff=1 on the target command line.
++ */
++static bool regulator_handoff_adopt;
++
++static int __init regulator_handoff_setup(char *str)
++{
++	unsigned long val;
++
++	if (!str || !*str) {
++		regulator_handoff_adopt = true;
++		return 1;
++	}
++
++	if (kstrtoul(str, 0, &val))
++		return 1;
++
++	regulator_handoff_adopt = !!val;
++	return 1;
++}
++__setup("regulator_handoff=", regulator_handoff_setup);
++
++/**
++ * regulator_in_handoff_mode() - true when this kernel adopted a live SoC
++ *
++ * Callers use this to suppress rail-lowering actions that are correct on a
++ * cold boot but destructive when the hardware was handed over already powered.
++ *
++ * Return: true if regulator_handoff was set on the kernel command line.
++ */
++bool regulator_in_handoff_mode(void)
++{
++	return regulator_handoff_adopt;
++}
++EXPORT_SYMBOL_GPL(regulator_in_handoff_mode);
++
+ static struct dentry *debugfs_root;
+ 
+ /*
+@@ -6033,6 +6080,16 @@ static int regulator_late_cleanup(struct device *dev, void *data)
+ 	if (_regulator_is_enabled(rdev) <= 0)
+ 		goto unlock;
+ 
++	/*
++	 * In handoff adoption mode this rail is enabled because the previous
++	 * kernel enabled it, not because we did. "Unused by us" says nothing
++	 * about whether live hardware needs it, so leave it alone and say so.
++	 */
++	if (regulator_in_handoff_mode()) {
++		rdev_info(rdev, "handoff: leaving enabled, unused-rail cleanup suppressed\n");
++		goto unlock;
++	}
++
+ 	if (have_full_constraints()) {
+ 		/* We log since this may kill the system if it goes
+ 		 * wrong. */
+diff --git a/drivers/regulator/proxy-consumer.c b/drivers/regulator/proxy-consumer.c
+index 3c44845..4c598a9 100644
+--- a/drivers/regulator/proxy-consumer.c
++++ b/drivers/regulator/proxy-consumer.c
+@@ -15,6 +15,7 @@
+ #include <linux/of.h>
+ #include <linux/slab.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/regulator/machine.h>
+ #include <linux/regulator/proxy-consumer.h>
+ 
+ struct proxy_consumer {
+@@ -182,11 +183,39 @@ int regulator_proxy_consumer_register(struct device *dev,
+ }
+ EXPORT_SYMBOL(regulator_proxy_consumer_register);
+ 
++/* Number of proxy votes deliberately held because of handoff mode. */
++static unsigned int proxy_consumers_retained;
++static LIST_HEAD(r73_retained_list);
++static bool r73_releasing;
++
+ /* proxy_consumer_list_lock must be held by caller. */
+ static int regulator_proxy_consumer_remove(struct proxy_consumer *consumer)
+ {
+ 	int ret = 0;
+ 
++	/*
++	 * Handoff adoption mode: this kernel inherited a running SoC. A proxy
++	 * vote exists precisely to hold a rail up until a real consumer takes
++	 * over, and in an adopting kernel the real consumers live in the
++	 * PREVIOUS kernel, so they will never appear here. Dropping the vote
++	 * (regulator_disable + set_voltage(0, INT_MAX)) lowers a live shared
++	 * rail - on CX/MX that browns out the SoC with no panic and no pstore.
++	 *
++	 * So retain the vote permanently: unlink the bookkeeping but keep both
++	 * the regulator reference and the consumer object, which keeps the
++	 * enable count and the voltage request in place for the lifetime of
++	 * this kernel. The object is intentionally not freed.
++	 */
++	if (regulator_in_handoff_mode() && !r73_releasing) {
++		proxy_consumers_retained++;
++		pr_info("proxy-consumer: handoff: retaining vote for %s (enable=%d, range=[%d, %d] uV, load=%u uA); total retained=%u\n",
++			consumer->dev ? dev_name(consumer->dev) : "(null)",
++			consumer->enable, consumer->min_uV, consumer->max_uV,
++			consumer->current_uA, proxy_consumers_retained);
++		list_move_tail(&consumer->list, &r73_retained_list);
++		return 0;
++	}
++
+ 	if (consumer->enable) {
+ 		ret = regulator_disable(consumer->reg);
+ 		if (ret)
+@@ -213,6 +242,50 @@ static int regulator_proxy_consumer_remove(struct proxy_consumer *consumer)
+ 	return ret;
+ }
+ 
++/* token of the comma list @list that occurs in @name */
++static bool r73_listed(const char *list, const char *name)
++{
++	char tok[48];
++	size_t n;
++
++	while (*list) {
++		n = strcspn(list, ",\n");
++		if (n && n < sizeof(tok)) {
++			memcpy(tok, list, n);
++			tok[n] = 0;
++			if (strstr(name, tok))
++				return true;
++		}
++		list += n;
++		if (*list)
++			list++;
++	}
++	return false;
++}
++
++/* echo af09000,15709000 > .../handoff_release : drop the retained votes of these devices */
++static int r73_release_set(const char *val, const struct kernel_param *kp)
++{
++	struct proxy_consumer *c, *t;
++	int n = 0;
++
++	mutex_lock(&proxy_consumer_list_lock);
++	r73_releasing = true;
++	list_for_each_entry_safe(c, t, &r73_retained_list, list) {
++		if (!c->dev || !r73_listed(val, dev_name(c->dev)))
++			continue;
++		pr_warn("R73_REL proxy vote of %s released\n", dev_name(c->dev));
++		regulator_proxy_consumer_remove(c);
++		n++;
++	}
++	r73_releasing = false;
++	mutex_unlock(&proxy_consumer_list_lock);
++	return n ? 0 : -ENOENT;
++}
++
++static const struct kernel_param_ops r73_release_ops = { .set = r73_release_set };
++module_param_cb(handoff_release, &r73_release_ops, NULL, 0200);
++
+ /**
+  * regulator_proxy_consumer_unregister() - unregister the proxy consumers of a
+  *					   device and remove their boot time
+diff --git a/drivers/regulator/rpmh-regulator.c b/drivers/regulator/rpmh-regulator.c
+index 9c73d71..eff8df8 100644
+--- a/drivers/regulator/rpmh-regulator.c
++++ b/drivers/regulator/rpmh-regulator.c
+@@ -8,6 +8,8 @@
+ #include <linux/err.h>
+ #include <linux/ipc_logging.h>
+ #include <linux/kernel.h>
++#include <linux/kprobes.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+@@ -247,6 +249,7 @@ struct rpmh_aggr_vreg {
+ 	bool				always_wait_for_ack;
+ 	bool				next_wait_for_ack;
+ 	bool				sleep_request_sent;
++	bool				handoff_suppress_logged;
+ 	struct rpmh_vreg		*vreg;
+ 	int				vreg_count;
+ 	struct rpmh_regulator_mode	*mode;
+@@ -783,6 +786,254 @@ static void rpmh_regulator_reorder_cmds(struct rpmh_aggr_vreg *aggr_vreg,
+ 	}
+ }
+ 
++/*
++ * Number of aggregate requests this kernel did not transmit because it runs
++ * in handoff adoption mode (regulator_handoff=1).
++ */
++static atomic_t rpmh_regulator_handoff_suppressed = ATOMIC_INIT(0);
++
++static int rpmh_regulator_handoff_suppressed_get(char *buffer,
++					const struct kernel_param *kp)
++{
++	return scnprintf(buffer, PAGE_SIZE, "%d\n",
++			 atomic_read(&rpmh_regulator_handoff_suppressed));
++}
++
++static const struct kernel_param_ops rpmh_regulator_handoff_suppressed_ops = {
++	.get = rpmh_regulator_handoff_suppressed_get,
++};
++
++/*
++ * Read-only. Nonzero means the regulator framework asked for at least one
++ * RPMh vote that was deliberately not sent, so hardware still runs on the
++ * previous kernel's votes rather than on what this kernel believes it set.
++ */
++module_param_cb(handoff_suppressed, &rpmh_regulator_handoff_suppressed_ops,
++		NULL, 0444);
++
++static bool *r73_skip_flag;
++static DEFINE_MUTEX(r73_live_lock);
++
++static __nocfi bool *r73_find_skip_flag(void)
++{
++	struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
++	unsigned long (*lookup)(const char *name);
++
++	if (register_kprobe(&kp) < 0)
++		return ERR_PTR(-ENOENT);
++	lookup = (void *)kp.addr;
++	unregister_kprobe(&kp);
++	return (bool *)lookup("rpmh_handoff_skip_votes") ?: ERR_PTR(-ENOENT);
++}
++
++/* Bracket a vote that must reach the hardware although qcom_rpmh skips votes. */
++void r73_votes_live_begin(bool *was)
++{
++	mutex_lock(&r73_live_lock);
++	if (!r73_skip_flag) {
++		r73_skip_flag = r73_find_skip_flag();
++		pr_warn("R73_RPMH skip flag lookup %s, value=%d\n",
++			IS_ERR(r73_skip_flag) ? "failed" : "ok",
++			IS_ERR(r73_skip_flag) ? -1 : *r73_skip_flag);
++	}
++	*was = false;
++	if (!IS_ERR(r73_skip_flag)) {
++		*was = READ_ONCE(*r73_skip_flag);
++		WRITE_ONCE(*r73_skip_flag, false);
++	}
++}
++EXPORT_SYMBOL_GPL(r73_votes_live_begin);
++
++void r73_votes_live_end(bool was)
++{
++	if (!IS_ERR(r73_skip_flag))
++		WRITE_ONCE(*r73_skip_flag, was);
++	mutex_unlock(&r73_live_lock);
++}
++EXPORT_SYMBOL_GPL(r73_votes_live_end);
++
++static int r73_rpmh_write_live(const struct device *dev, const struct tcs_cmd *cmd, u32 n)
++{
++	ktime_t t0;
++	bool was;
++	int rc;
++
++	r73_votes_live_begin(&was);
++	t0 = ktime_get();
++	rc = rpmh_write(dev, RPMH_ACTIVE_ONLY_STATE, cmd, n);
++	pr_warn("R73_RPMH live write addr=%#x data=%#x n=%u rc=%d took=%lldus\n",
++		cmd[0].addr, cmd[0].data, n, rc, ktime_us_delta(ktime_get(), t0));
++	r73_votes_live_end(was);
++	return rc;
++}
++
++static char *r73_allow = "mmcx.lvl,mxc.lvl,ldob5";
++module_param_named(handoff_allow, r73_allow, charp, 0444);
++MODULE_PARM_DESC(handoff_allow, "RPMh resources whose votes are sent (raise-only) in handoff mode");
++static unsigned int r73_arc_level = 256;
++module_param_named(handoff_arc_level, r73_arc_level, uint, 0444);
++MODULE_PARM_DESC(handoff_arc_level, "Level sent for allowed ARC resources");
++
++static bool r73_vote_allowed(const char *name)
++{
++	const char *p = r73_allow;
++	size_t n = strlen(name);
++
++	while (p && *p) {
++		if (!strncmp(p, name, n) && (p[n] == ',' || !p[n]))
++			return true;
++		p = strchr(p, ',');
++		if (p)
++			p++;
++	}
++	return false;
++}
++
++/* ARC resources (exact names, comma list) that follow the real request, down as well as up. */
++static char r73_lower[64];
++module_param_string(handoff_lower, r73_lower, sizeof(r73_lower), 0644);
++
++static bool r73_may_lower(const char *name)
++{
++	size_t n = strlen(name);
++	const char *p = r73_lower;
++
++	while (*p) {
++		size_t k = strcspn(p, ",\n");
++
++		if (k == n && !strncmp(p, name, n))
++			return true;
++		p += k;
++		if (*p)
++			p++;
++	}
++	return false;
++}
++
++#define R73_ARC_MAX 16
++static struct rpmh_aggr_vreg *r73_arcs[R73_ARC_MAX];
++
++static void r73_note_arc(struct rpmh_aggr_vreg *a)
++{
++	int i;
++
++	if (a->regulator_type != RPMH_REGULATOR_TYPE_ARC)
++		return;
++	for (i = 0; i < R73_ARC_MAX; i++)
++		if (r73_arcs[i] == a || (!r73_arcs[i] && !cmpxchg(&r73_arcs[i], NULL, a)))
++			return;
++}
++
++/* Send one ARC level for a resource, never below what this kernel already sent. */
++int r73_rpmh_raise(const char *name, u32 level)
++{
++	struct rpmh_regulator_request *sent;
++	struct rpmh_aggr_vreg *a = NULL;
++	struct tcs_cmd cmd = { 0 };
++	int i, rc = 0;
++
++	for (i = 0; i < R73_ARC_MAX && r73_arcs[i]; i++)
++		if (!strcmp(r73_arcs[i]->resource_name, name))
++			a = r73_arcs[i];
++	if (!a)
++		return -ENODEV;
++	mutex_lock(&a->lock);
++	sent = &a->aggr_req_active;
++	for (i = 0; i < a->level_count - 1 && a->level[i] < level; i++)
++		;
++	if (!(sent->valid & BIT(RPMH_REGULATOR_REG_ARC_LEVEL)) ||
++	    sent->reg[RPMH_REGULATOR_REG_ARC_LEVEL] < i) {
++		cmd.addr = a->addr;
++		cmd.data = i;
++		cmd.wait = true;
++		rc = r73_rpmh_write_live(a->dev, &cmd, 1);
++		if (!rc) {
++			sent->reg[RPMH_REGULATOR_REG_ARC_LEVEL] = i;
++			sent->valid |= BIT(RPMH_REGULATOR_REG_ARC_LEVEL);
++		}
++		pr_warn("R73_RPMH raise %s idx=%d level=%u rc=%d\n", name, i, a->level[i], rc);
++	}
++	mutex_unlock(&a->lock);
++	return rc;
++}
++EXPORT_SYMBOL_GPL(r73_rpmh_raise);
++
++/* Raise-only, active set only. aggr_req_active records what was really sent. */
++static int r73_send_allowed(struct rpmh_aggr_vreg *aggr_vreg,
++			    struct rpmh_regulator_request *req, int max_reg_index)
++{
++	struct tcs_cmd cmd[RPMH_REGULATOR_REG_MAX] = { {0} };
++	struct rpmh_regulator_request *sent = &aggr_vreg->aggr_req_active;
++	int i, j = 0, rc;
++
++	if (aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_ARC &&
++	    r73_may_lower(aggr_vreg->resource_name)) {
++		u32 lvl = (req->valid & BIT(RPMH_REGULATOR_REG_ARC_LEVEL)) ?
++				req->reg[RPMH_REGULATOR_REG_ARC_LEVEL] : 0;
++
++		if ((sent->valid & BIT(RPMH_REGULATOR_REG_ARC_LEVEL)) &&
++		    sent->reg[RPMH_REGULATOR_REG_ARC_LEVEL] == lvl)
++			return 0;
++		cmd[0].addr = aggr_vreg->addr;
++		cmd[0].data = lvl;
++		cmd[0].wait = true;
++		rc = r73_rpmh_write_live(aggr_vreg->dev, cmd, 1);
++		if (!rc) {
++			sent->reg[RPMH_REGULATOR_REG_ARC_LEVEL] = lvl;
++			sent->valid |= BIT(RPMH_REGULATOR_REG_ARC_LEVEL);
++		}
++		return rc;
++	}
++
++	if (aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_ARC) {
++		if (!(req->valid & BIT(RPMH_REGULATOR_REG_ARC_LEVEL)) ||
++		    !req->reg[RPMH_REGULATOR_REG_ARC_LEVEL])
++			return 0;
++		for (i = 0; i < aggr_vreg->level_count; i++)
++			if (aggr_vreg->level[i] >= r73_arc_level)
++				break;
++		if (i == aggr_vreg->level_count)
++			return 0;
++		req->reg[RPMH_REGULATOR_REG_ARC_LEVEL] = i;
++		req->valid = BIT(RPMH_REGULATOR_REG_ARC_LEVEL);
++	} else if (aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_VRM) {
++		/* nothing is sent until the rail is wanted on with a known voltage */
++		if (!(req->valid & BIT(RPMH_REGULATOR_REG_VRM_ENABLE)) ||
++		    !req->reg[RPMH_REGULATOR_REG_VRM_ENABLE] ||
++		    !(req->valid & BIT(RPMH_REGULATOR_REG_VRM_VOLTAGE)) ||
++		    !req->reg[RPMH_REGULATOR_REG_VRM_VOLTAGE])
++			return 0;
++	} else {
++		return 0;
++	}
++
++	for (i = 0; i < max_reg_index; i++) {
++		if (!(req->valid & BIT(i)))
++			continue;
++		if ((sent->valid & BIT(i)) && req->reg[i] <= sent->reg[i])
++			continue;
++		cmd[j].addr = aggr_vreg->addr + i * 4;
++		cmd[j].data = req->reg[i];
++		cmd[j].wait = true;
++		j++;
++	}
++	if (!j)
++		return 0;
++	rpmh_regulator_reorder_cmds(aggr_vreg, cmd, j);
++	rc = r73_rpmh_write_live(aggr_vreg->dev, cmd, j);
++	pr_warn("R73_RPMH %s sent n=%d data=%#x/%#x/%#x rc=%d\n", aggr_vreg->resource_name,
++		j, cmd[0].data, cmd[1].data, cmd[2].data, rc);
++	if (rc)
++		return rc;
++	for (i = 0; i < max_reg_index; i++) {
++		if (!(req->valid & BIT(i)))
++			continue;
++		sent->reg[i] = (sent->valid & BIT(i)) ? max(sent->reg[i], req->reg[i]) : req->reg[i];
++		sent->valid |= BIT(i);
++	}
++	return 0;
++}
++
+ /**
+  * rpmh_regulator_send_aggregate_requests() - aggregate the requests from all
+  *		regulators associated with an RPMh resource and send the request
+@@ -815,6 +1066,40 @@ rpmh_regulator_send_aggregate_requests(struct rpmh_vreg *vreg)
+ 
+ 	rpmh_regulator_aggregate_requests(aggr_vreg, &req_active, &req_sleep);
+ 
++	/*
++	 * Handoff adoption: transmit nothing.
++	 *
++	 * After handoff the SoC runs on votes the previous kernel placed in this
++	 * same RSC DRV. RPMh keeps one vote per DRV per resource, so any vote we
++	 * send REPLACES that one. Our aggregate is a max over this kernel's few
++	 * vregs and cannot see the previous kernel's consumers, and the first
++	 * request on a resource has no known prior value to compare against, so
++	 * no amount of clamping makes a send safe. Keep the inherited votes.
++	 *
++	 * Returning 0 tells the regulator framework the request took effect. That
++	 * is deliberate adoption policy, not a transport result: it is counted in
++	 * handoff_suppressed and logged once per resource at error level so that
++	 * it survives loglevel filtering. Rails cannot be raised in this mode.
++	 * The cached aggr_req_* state is left untouched, so nothing here claims a
++	 * value was delivered to hardware.
++	 */
++	if (regulator_in_handoff_mode())
++		r73_note_arc(aggr_vreg);
++	if (regulator_in_handoff_mode() &&
++	    (r73_vote_allowed(aggr_vreg->resource_name) ||
++	     (aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_ARC &&
++	      r73_may_lower(aggr_vreg->resource_name))))
++		return r73_send_allowed(aggr_vreg, &req_active, max_reg_index);
++	if (regulator_in_handoff_mode()) {
++		atomic_inc(&rpmh_regulator_handoff_suppressed);
++		if (!aggr_vreg->handoff_suppress_logged) {
++			aggr_vreg->handoff_suppress_logged = true;
++			aggr_vreg_err(aggr_vreg, "handoff: vote not sent, keeping inherited RPMh vote (total suppressed=%d)\n",
++				atomic_read(&rpmh_regulator_handoff_suppressed));
++		}
++		return 0;
++	}
++
+ 	/*
+ 	 * Check if the aggregated sleep set parameter values differ from the
+ 	 * aggregated active set parameter values.
+diff --git a/drivers/scsi/ufs/ufs-qcom-ice.c b/drivers/scsi/ufs/ufs-qcom-ice.c
+index ffaa013..835876e 100644
+--- a/drivers/scsi/ufs/ufs-qcom-ice.c
++++ b/drivers/scsi/ufs/ufs-qcom-ice.c
+@@ -9,6 +9,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/qcom_scm.h>
+ #include <linux/qtee_shmbridge.h>
++#include <linux/ufs-crypto-handoff.h>
+ 
+ #include "ufshcd-crypto.h"
+ #include <linux/crypto-qti-common.h>
+@@ -94,6 +95,34 @@ static bool qcom_ice_supported(struct ufs_qcom_host *host)
+ 	return true;
+ }
+ 
++/* Only the original anorak UFS/ICE/HWKM windows are supported by R70. */
++static int ufs_qcom_ice_handoff_resources(struct platform_device *pdev)
++{
++	static const struct {
++		const char *name;
++		resource_size_t start;
++		resource_size_t size;
++	} windows[] = {
++		{ "ufs_mem", 0x01d84000, 0x3000 },
++		{ "ufs_ice", 0x01d88000, 0x8000 },
++		{ "ufs_ice_hwkm", 0x01d90000, 0x9000 },
++	};
++	struct resource *res;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(windows); i++) {
++		res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
++						   windows[i].name);
++		if (!res || res->start != windows[i].start ||
++		    resource_size(res) != windows[i].size) {
++			dev_err(&pdev->dev, "R70: unsupported %s aperture\n",
++				windows[i].name);
++			return -ERANGE;
++		}
++	}
++	return 0;
++}
++
+ int ufs_qcom_ice_init(struct ufs_qcom_host *host)
+ {
+ 	struct ufs_hba *hba = host->hba;
+@@ -105,9 +134,15 @@ int ufs_qcom_ice_init(struct ufs_qcom_host *host)
+ #endif
+ 	int err;
+ 
++	if (ufshcd_crypto_handoff_enabled()) {
++		err = ufs_qcom_ice_handoff_resources(pdev);
++		if (err)
++			return err;
++	}
++
+ 	if (!(ufshcd_readl(hba, REG_CONTROLLER_CAPABILITIES) &
+ 	      MASK_CRYPTO_SUPPORT))
+-		return 0;
++		return ufshcd_crypto_handoff_enabled() ? -EOPNOTSUPP : 0;
+ 
+ 	ice_base_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ufs_ice");
+ 	if (!ice_base_res) {
+@@ -149,7 +184,7 @@ int ufs_qcom_ice_init(struct ufs_qcom_host *host)
+ disable:
+ 	dev_warn(dev, "Disabling inline encryption support\n");
+ 	hba->caps &= ~UFSHCD_CAP_CRYPTO;
+-	return 0;
++	return ufshcd_crypto_handoff_enabled() ? -EOPNOTSUPP : 0;
+ }
+ 
+ static void qcom_ice_low_power_mode_enable(struct ufs_qcom_host *host)
+@@ -180,6 +215,7 @@ static void qcom_ice_optimization_enable(struct ufs_qcom_host *host)
+ 
+ int ufs_qcom_ice_enable(struct ufs_qcom_host *host)
+ {
++	ufshcd_crypto_handoff_stop("ice-reenable", -EPERM);
+ 	if (!(host->hba->caps & UFSHCD_CAP_CRYPTO))
+ 		return 0;
+ 
+@@ -190,10 +226,11 @@ int ufs_qcom_ice_enable(struct ufs_qcom_host *host)
+ 
+ void ufs_qcom_ice_disable(struct ufs_qcom_host *host)
+ {
++	ufshcd_crypto_handoff_stop("ice-disable", -EPERM);
+ 	if (!(host->hba->caps & UFSHCD_CAP_CRYPTO))
+ 		return;
+ 	if (host->hba->quirks & UFSHCD_QUIRK_CUSTOM_KEYSLOT_MANAGER)
+-		return crypto_qti_disable();
++		return; /* handoff: ICE left alone, /metadata needs no key */
+ }
+ 
+ /* Poll until all BIST bits are reset */
+@@ -208,7 +245,8 @@ static int qcom_ice_wait_bist_status(struct ufs_qcom_host *host)
+ 			break;
+ 		udelay(50);
+ 	}
+-	if (reg)
++	if (ufshcd_crypto_handoff_enabled() ?
++	    (reg & QCOM_ICE_BIST_STATUS_MASK) : reg)
+ 		return -ETIMEDOUT;
+ 	return 0;
+ }
+diff --git a/drivers/scsi/ufs/ufs-qcom.c b/drivers/scsi/ufs/ufs-qcom.c
+index f21692e..5f94731 100644
+--- a/drivers/scsi/ufs/ufs-qcom.c
++++ b/drivers/scsi/ufs/ufs-qcom.c
+@@ -25,6 +25,7 @@
+ #include <linux/ipc_logging.h>
+ #include <linux/nvmem-consumer.h>
+ #include <linux/irq.h>
++#include <linux/ufs-crypto-handoff.h>
+ 
+ #include "ufshcd.h"
+ #include "ufshcd-pltfrm.h"
+@@ -35,6 +36,11 @@
+ #include "ufshcd-crypto-qti.h"
+ #include <trace/hooks/ufshcd.h>
+ 
++static int handoff_ufs_stop;
++module_param_named(handoff_ufs_stop, handoff_ufs_stop, int, 0644);
++MODULE_PARM_DESC(handoff_ufs_stop, "Bail out of UFS probe at this stage marker (debug)");
++
++
+ #define UFS_QCOM_DEFAULT_DBG_PRINT_EN	\
+ 	(UFS_QCOM_DBG_PRINT_REGS_EN | UFS_QCOM_DBG_PRINT_TEST_BUS_EN)
+ 
+@@ -490,6 +496,7 @@ static int ufs_qcom_host_reset(struct ufs_hba *hba)
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+ 	bool reenable_intr = false;
+ 
++	ufshcd_crypto_handoff_stop("qcom-host-reset", -EPERM);
+ 	host->reset_in_progress = true;
+ 
+ 	if (!host->core_reset) {
+@@ -565,6 +572,8 @@ static int ufs_qcom_phy_power_off(struct ufs_hba *hba)
+ 	struct phy *phy = host->generic_phy;
+ 	int ret = 0;
+ 
++	ufshcd_crypto_handoff_stop("qcom-phy-off", -EPERM);
++
+ 	mutex_lock(&host->phy_mutex);
+ 	if (host->is_phy_pwr_on) {
+ 		ret = phy_power_off(phy);
+@@ -727,6 +736,7 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
+ 
+ 	switch (status) {
+ 	case PRE_CHANGE:
++		ufshcd_crypto_handoff_stop("qcom-hce-power-sequence", -EPERM);
+ 		ufs_qcom_force_mem_config(hba);
+ 		ufs_qcom_power_up_sequence(hba);
+ 		/*
+@@ -1245,7 +1255,7 @@ static int ufs_qcom_enable_vreg(struct device *dev, struct ufs_vreg *vreg)
+ {
+ 	int ret = 0;
+ 
+-	if (vreg->enabled)
++	if (vreg->enabled || !vreg->reg)
+ 		return ret;
+ 
+ 	ret = ufs_qcom_config_vreg(dev, vreg, true);
+@@ -1265,7 +1275,7 @@ static int ufs_qcom_disable_vreg(struct device *dev, struct ufs_vreg *vreg)
+ {
+ 	int ret = 0;
+ 
+-	if (!vreg->enabled)
++	if (!vreg->enabled || !vreg->reg)
+ 		return ret;
+ 
+ 	ret = regulator_disable(vreg->reg);
+@@ -1461,6 +1471,9 @@ static void ufs_qcom_device_reset_ctrl(struct ufs_hba *hba, bool asserted)
+ {
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+ 
++	if (asserted)
++		ufshcd_crypto_handoff_stop("qcom-device-reset-assert", -EPERM);
++
+ 	/* reset gpio is optional */
+ 	if (!host->device_reset)
+ 		return;
+@@ -1839,9 +1852,32 @@ err:
+ 	return NULL;
+ }
+ 
++static void ufs_qcom_bus_unregister(void *data)
++{
++	struct ufs_qcom_host *host = data;
++	struct qcom_bus_scale_data *qsd = host->qbsd;
++
++	if (!qsd)
++		return;
++
++	/* Drain callbacks before clearing the variant or releasing their paths. */
++	if (host->bus_vote.max_bus_bw.attr.name) {
++		device_remove_file(host->hba->dev, &host->bus_vote.max_bus_bw);
++		host->bus_vote.max_bus_bw.attr.name = NULL;
++	}
++
++	if (!IS_ERR_OR_NULL(qsd->cpu_ufs))
++		icc_put(qsd->cpu_ufs);
++	qsd->cpu_ufs = NULL;
++	if (!IS_ERR_OR_NULL(qsd->ufs_ddr))
++		icc_put(qsd->ufs_ddr);
++	qsd->ufs_ddr = NULL;
++	host->qbsd = NULL;
++}
++
+ static int ufs_qcom_bus_register(struct ufs_qcom_host *host)
+ {
+-	int err = 0;
++	int err;
+ 	struct device *dev = host->hba->dev;
+ 	struct qcom_bus_scale_data *qsd;
+ 
+@@ -1854,16 +1890,18 @@ static int ufs_qcom_bus_register(struct ufs_qcom_host *host)
+ 
+ 	qsd->ufs_ddr = of_icc_get(dev, UFS_DDR);
+ 	if (IS_ERR(qsd->ufs_ddr)) {
++		err = PTR_ERR(qsd->ufs_ddr);
+ 		dev_err(dev, "Error: (%d) failed getting %s path\n",
+-			PTR_ERR(qsd->ufs_ddr), UFS_DDR);
+-		return PTR_ERR(qsd->ufs_ddr);
++			err, UFS_DDR);
++		goto out_unregister;
+ 	}
+ 
+ 	qsd->cpu_ufs = of_icc_get(dev, CPU_UFS);
+ 	if (IS_ERR(qsd->cpu_ufs)) {
++		err = PTR_ERR(qsd->cpu_ufs);
+ 		dev_err(dev, "Error: (%d) failed getting %s path\n",
+-			PTR_ERR(qsd->cpu_ufs), CPU_UFS);
+-		return PTR_ERR(qsd->cpu_ufs);
++			err, CPU_UFS);
++		goto out_unregister;
+ 	}
+ 
+ 	/* cache the vote index for minimum and maximum bandwidth */
+@@ -1876,10 +1914,20 @@ static int ufs_qcom_bus_register(struct ufs_qcom_host *host)
+ 	host->bus_vote.max_bus_bw.attr.name = "max_bus_bw";
+ 	host->bus_vote.max_bus_bw.attr.mode = S_IRUGO | S_IWUSR;
+ 	err = device_create_file(dev, &host->bus_vote.max_bus_bw);
+-	if (err)
++	if (err) {
++		/* A failed create must not remove a pre-existing attribute. */
++		host->bus_vote.max_bus_bw.attr.name = NULL;
+ 		dev_err(dev, "Error: (%d) Failed to create sysfs entries\n",
+ 			err);
+-	return 0;
++		goto out_unregister;
++	}
++
++	/* Also cover teardown after a successful probe; explicit unwind is safe. */
++	return devm_add_action_or_reset(dev, ufs_qcom_bus_unregister, host);
++
++out_unregister:
++	ufs_qcom_bus_unregister(host);
++	return err;
+ }
+ 
+ static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
+@@ -2404,6 +2452,8 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
+ 	 */
+ 	if (!host)
+ 		return 0;
++	if (!on)
++		ufshcd_crypto_handoff_stop("qcom-clocks-off", -EPERM);
+ 
+ 	phy =  host->generic_phy;
+ 	switch (status) {
+@@ -2461,6 +2511,7 @@ ufs_qcom_reset_assert(struct reset_controller_dev *rcdev, unsigned long id)
+ {
+ 	struct ufs_qcom_host *host = rcdev_to_ufs_host(rcdev);
+ 
++	ufshcd_crypto_handoff_stop("qcom-reset-assert", -EPERM);
+ 	/* Currently this code only knows about a single reset. */
+ 	WARN_ON(id);
+ 	ufs_qcom_assert_reset(host->hba);
+@@ -2474,6 +2525,7 @@ ufs_qcom_reset_deassert(struct reset_controller_dev *rcdev, unsigned long id)
+ {
+ 	struct ufs_qcom_host *host = rcdev_to_ufs_host(rcdev);
+ 
++	ufshcd_crypto_handoff_stop("qcom-reset-deassert", -EPERM);
+ 	/* Currently this code only knows about a single reset. */
+ 	WARN_ON(id);
+ 	ufs_qcom_deassert_reset(host->hba);
+@@ -2509,16 +2561,16 @@ static int ufs_qcom_parse_reg_info(struct ufs_qcom_host *host, char *name,
+ 	struct device *dev = host->hba->dev;
+ 	struct device_node *np = dev->of_node;
+ 
++	*out_vreg = NULL;
+ 	if (!np) {
+ 		dev_err(dev, "%s: non DT initialization\n", __func__);
+ 		goto out;
+ 	}
+ 
+ 	snprintf(prop_name, MAX_PROP_SIZE, "%s-supply", name);
+-	if (!of_parse_phandle(np, prop_name, 0)) {
+-		dev_info(dev, "%s: Unable to find %s regulator, assuming enabled\n",
+-			 __func__, prop_name);
+-		ret = -ENODEV;
++	if (!of_find_property(np, prop_name, NULL)) {
++		/* This optional supply was not described by the platform. */
++		dev_dbg(dev, "%s: no %s property\n", __func__, prop_name);
+ 		goto out;
+ 	}
+ 
+@@ -2536,11 +2588,13 @@ static int ufs_qcom_parse_reg_info(struct ufs_qcom_host *host, char *name,
+ 		goto out;
+ 	}
+ 
+-	vreg->reg = devm_regulator_get(dev, vreg->name);
++	vreg->reg = devm_regulator_get_optional(dev, vreg->name);
+ 	if (IS_ERR(vreg->reg)) {
+ 		ret = PTR_ERR(vreg->reg);
+-		dev_err(dev, "%s: %s get failed, err=%d\n",
+-			__func__, vreg->name, ret);
++		if (ret != -EPROBE_DEFER)
++			dev_err(dev, "%s: %s get failed, err=%d\n",
++				__func__, vreg->name, ret);
++		goto out;
+ 	}
+ 
+ 	snprintf(prop_name, MAX_PROP_SIZE, "%s-min-uV", name);
+@@ -3239,6 +3293,8 @@ struct thermal_cooling_device_ops ufs_thermal_ops = {
+  * Returns -EPROBE_DEFER if binding fails, returns negative error
+  * on phy power up failure and returns zero on success.
+  */
++extern int ufs_handoff_stage;
++
+ static int ufs_qcom_init(struct ufs_hba *hba)
+ {
+ 	int err;
+@@ -3250,6 +3306,9 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+ 	struct ufs_clk_info *clki;
+ 	struct device_node *np = dev->of_node;
+ 
++	ufs_handoff_stage = 101;
++	if (handoff_ufs_stop && 101 == handoff_ufs_stop)
++		return -ENODEV;
+ 	host = devm_kzalloc(dev, sizeof(*host), GFP_KERNEL);
+ 	if (!host) {
+ 		err = -ENOMEM;
+@@ -3313,8 +3372,9 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+ 		}
+ 	}
+ 
++	/* QUEST3S_KEXEC_ADOPT: do not assert the device reset when adopting. */
+ 	host->device_reset = devm_gpiod_get_optional(dev, "reset",
+-						     GPIOD_OUT_HIGH);
++			ufshcd_handoff_adopt_enabled() ? GPIOD_OUT_LOW : GPIOD_OUT_HIGH);
+ 	if (IS_ERR(host->device_reset)) {
+ 		err = PTR_ERR(host->device_reset);
+ 		if (err != -EPROBE_DEFER)
+@@ -3322,12 +3382,44 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+ 		goto out_variant_clear;
+ 	}
+ 
++	ufs_handoff_stage = 102;
++	if (handoff_ufs_stop && 102 == handoff_ufs_stop) {
++		err = -ENODEV;
++		goto out_variant_clear;
++	}
+ 	err = ufs_qcom_bus_register(host);
+ 	if (err)
+ 		goto out_variant_clear;
++	ufs_handoff_stage = 103;
++	if (handoff_ufs_stop && 103 == handoff_ufs_stop) {
++		err = -ENODEV;
++		goto out_variant_clear;
++	}
+ 
+-	ufs_qcom_get_controller_revision(hba, &host->hw_ver.major,
+-		&host->hw_ver.minor, &host->hw_ver.step);
++	if (ufshcd_handoff_adopt_enabled()) {
++		/*
++		 * QUEST3S_KEXEC_ADOPT: the controller was already brought up by
++		 * the replaced kernel.  Reading REG_UFS_HW_VERSION before this
++		 * driver has enabled its clocks is a synchronous MMIO access and
++		 * can stall forever if the UFS block is not reachable yet, which
++		 * is exactly what kills the target ~18 s after the handoff.
++		 * Default to the v2+ register layout (dev_ref_clk_ctrl_mmio in
++		 * REG_UFS_CFG1) unless the DTB pins a version explicitly.
++		 */
++		u32 ver[3] = { 0x02, 0x00, 0x00 };
++
++		of_property_read_u32_array(np, "qcom,ufs-hw-version", ver,
++					   ARRAY_SIZE(ver));
++		host->hw_ver.major = ver[0];
++		host->hw_ver.minor = ver[1];
++		host->hw_ver.step = ver[2];
++		dev_info(dev, "handoff: skip HW_VERSION read, assume v%x.%x.%x\n",
++			 host->hw_ver.major, host->hw_ver.minor,
++			 host->hw_ver.step);
++	} else {
++		ufs_qcom_get_controller_revision(hba, &host->hw_ver.major,
++			&host->hw_ver.minor, &host->hw_ver.step);
++	}
+ 
+ 	/*
+ 	 * for newer controllers, device reference clock control bit has
+@@ -3362,7 +3454,20 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+ 	 */
+ 	err = ufs_qcom_parse_reg_info(host, "qcom,vddp-ref-clk",
+ 				      &host->vddp_ref_clk);
++	if (err)
++		goto out_variant_clear;
+ 
++	/*
++	 * The anorak PHY init acquires clock/regulator/reset handles; its
++	 * calibration and power sequencing are separate operations.  Even
++	 * when adopting the running link, later recovery needs these handles
++	 * and phy_exit() needs a matching init_count.
++	 */
++	ufs_handoff_stage = 104;
++	if (handoff_ufs_stop && 104 == handoff_ufs_stop) {
++		err = -ENODEV;
++		goto out_variant_clear;
++	}
+ 	err = phy_init(host->generic_phy);
+ 	if (err) {
+ 		dev_err(hba->dev, "%s: phy init failed, err %d\n",
+@@ -3382,6 +3487,8 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+ 
+ 	err = ufs_qcom_parse_reg_info(host, "qcom,vccq-parent",
+ 				      &host->vccq_parent);
++	if (err)
++		goto out_disable_vddp;
+ 	if (host->vccq_parent) {
+ 		err = ufs_qcom_enable_vreg(dev, host->vccq_parent);
+ 		if (err) {
+@@ -3406,6 +3513,8 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+ 	ufs_qcom_parse_turbo_clk_freq(host);
+ 	ufs_qcom_update_max_clk_freq(hba);
+ 	ufs_qcom_parse_lpm(host);
++	if (ufshcd_crypto_handoff_enabled())
++		host->disable_lpm = true;
+ 	if (host->disable_lpm)
+ 		pm_runtime_forbid(host->hba->dev);
+ 
+@@ -3413,8 +3522,10 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+ 	ufs_qcom_advertise_quirks(hba);
+ 
+ 	err = ufs_qcom_ice_init(host);
+-	if (err)
++	if (err) {
++		ufshcd_crypto_handoff_stop("ice-probe", err);
+ 		goto out_variant_clear;
++	}
+ 
+ 	/*
+ 	 * Instantiate crypto capabilities for wrapped keys.
+@@ -3422,7 +3533,20 @@ static int ufs_qcom_init(struct ufs_hba *hba)
+ 	 * If this is not defined, this API would return zero and
+ 	 * non-wrapped crypto capabilities will be instantiated.
+ 	 */
+-	ufshcd_qti_hba_init_crypto_capabilities(hba);
++	if (ufshcd_crypto_handoff_enabled()) {
++		err = ufshcd_qti_hba_init_crypto_capabilities(hba);
++		if (err) {
++			ufshcd_crypto_handoff_stop("wrapped-key-caps", err);
++			goto out_variant_clear;
++		}
++		/* Passive BIST check; do not replay the HCE power sequence. */
++		err = ufs_qcom_ice_resume(host);
++		if (err) {
++			ufshcd_crypto_handoff_stop("ice-adopt-bist", err);
++			goto out_variant_clear;
++		}
++	}
++	/* Frozen diagnostic mode still omits wrapped-key capabilities. */
+ 
+ 	ufs_qcom_set_bus_vote(hba, true);
+ 	/* enable the device ref clock for HS mode*/
+@@ -3483,6 +3607,7 @@ out_disable_vddp:
+ out_phy_exit:
+ 	phy_exit(host->generic_phy);
+ out_variant_clear:
++	ufs_qcom_bus_unregister(host);
+ 	ufshcd_set_variant(hba, NULL);
+ out:
+ 	return err;
+@@ -3492,9 +3617,11 @@ static void ufs_qcom_exit(struct ufs_hba *hba)
+ {
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+ 
++	ufshcd_crypto_handoff_stop("qcom-exit", -EPERM);
+ 	ufs_qcom_disable_lane_clks(host);
+ 	ufs_qcom_phy_power_off(hba);
+ 	phy_exit(host->generic_phy);
++	ufs_qcom_bus_unregister(host);
+ }
+ 
+ static int ufs_qcom_set_dme_vs_core_clk_ctrl_clear_div(struct ufs_hba *hba,
+@@ -5000,8 +5127,14 @@ static int ufs_cpufreq_status(void)
+ 
+ 	policy = cpufreq_cpu_get(0);
+ 	if (!policy) {
+-		dev_warn(dev, "cpufreq not probed yet, defer once\n");
+-		return -EPROBE_DEFER;
++		/*
++		 * QUEST3S handoff: the cpufreq-hw driver is a module that may
++		 * never probe in a handoff boot, and deferring here would make
++		 * the whole UFS probe defer forever (no scsi_host, no sda).
++		 * The cpufreq policy is only a performance hint, so continue.
++		 */
++		pr_warn("ufs_qcom: cpufreq not probed, continuing anyway\n");
++		return 0;
+ 	}
+ 
+ 	cpufreq_cpu_put(policy);
+@@ -5056,16 +5189,22 @@ static int ufs_qcom_read_boot_config(struct platform_device *pdev)
+  *
+  * Return zero for success and non-zero for failure
+  */
+-static int ufs_qcom_probe(struct platform_device *pdev)
++static int ufs_qcom_probe_impl(struct platform_device *pdev)
+ {
+ 	int err = 0;
+ 	struct device *dev = &pdev->dev;
+ 	struct device_node *np = dev->of_node;
+ 
++	ufs_handoff_stage = 107;
++	if (handoff_ufs_stop && 107 == handoff_ufs_stop)
++		return -ENODEV;
+ 	if (!ufs_qcom_read_boot_config(pdev)) {
+ 		dev_err(dev, "UFS is not boot dev.\n");
+ 		return err;
+ 	}
++	ufs_handoff_stage = 108;
++	if (handoff_ufs_stop && 108 == handoff_ufs_stop)
++		return -ENODEV;
+ 	/**
+ 	 * CPUFreq driver is needed for performance reasons.
+ 	 * Assumption - cpufreq gets probed the second time.
+@@ -5076,6 +5215,9 @@ static int ufs_qcom_probe(struct platform_device *pdev)
+ 	err = ufs_cpufreq_status();
+ 	if (err)
+ 		return err;
++	ufs_handoff_stage = 109;
++	if (handoff_ufs_stop && 109 == handoff_ufs_stop)
++		return -ENODEV;
+ 
+ 	/*
+ 	 * On qcom platforms, bootdevice is the primary storage
+@@ -5095,7 +5237,13 @@ static int ufs_qcom_probe(struct platform_device *pdev)
+ 		return -ENODEV;
+ 
+ 	/* Perform generic probe */
++	ufs_handoff_stage = 105;
++	if (handoff_ufs_stop && 105 == handoff_ufs_stop)
++		return -ENODEV;
+ 	err = ufshcd_pltfrm_init(pdev, &ufs_hba_qcom_vops);
++	if (!err)
++		ufs_handoff_stage = 106;
++	/* A successful init owns a registered host and an asynchronous scan. */
+ 	if (err)
+ 		dev_err(dev, "ufshcd_pltfrm_init() failed %d\n", err);
+ 
+@@ -5103,6 +5251,16 @@ static int ufs_qcom_probe(struct platform_device *pdev)
+ 	return err;
+ }
+ 
++static int ufs_qcom_probe(struct platform_device *pdev)
++{
++	int ret;
++
++	ufshcd_handoff_probe_enter();
++	ret = ufs_qcom_probe_impl(pdev);
++	ufshcd_handoff_probe_exit(ret);
++	return ret;
++}
++
+ /**
+  * ufs_qcom_remove - set driver_data of the device to NULL
+  * @pdev: pointer to platform device handle
+@@ -5221,6 +5379,17 @@ static struct platform_driver ufs_qcom_pltform = {
+ 		.acpi_match_table = ACPI_PTR(ufs_qcom_acpi_match),
+ 	},
+ };
+-module_platform_driver(ufs_qcom_pltform);
++static int __init ufs_qcom_pltform_wrap_init(void)
++{
++	return platform_driver_register(&ufs_qcom_pltform);
++}
++
++static void __exit ufs_qcom_pltform_wrap_exit(void)
++{
++	platform_driver_unregister(&ufs_qcom_pltform);
++}
++
++module_init(ufs_qcom_pltform_wrap_init);
++module_exit(ufs_qcom_pltform_wrap_exit);
+ 
+ MODULE_LICENSE("GPL v2");
+diff --git a/drivers/scsi/ufs/ufshcd-crypto-qti.c b/drivers/scsi/ufs/ufshcd-crypto-qti.c
+index 15107fc..43df7d1 100644
+--- a/drivers/scsi/ufs/ufshcd-crypto-qti.c
++++ b/drivers/scsi/ufs/ufshcd-crypto-qti.c
+@@ -8,6 +8,7 @@
+ #include <crypto/algapi.h>
+ #include <linux/platform_device.h>
+ #include <linux/crypto-qti-common.h>
++#include <linux/ufs-crypto-handoff.h>
+ 
+ #include "ufshcd-crypto-qti.h"
+ #include "ufs-qcom.h"
+@@ -49,6 +50,15 @@ static int ufshcd_crypto_qti_keyslot_program(struct blk_keyslot_manager *ksm,
+ 	int i = 0;
+ 	struct ice_mmio_data mmio_data;
+ 
++	if (ufshcd_crypto_handoff_enabled() &&
++	    (!key || slot >= ksm->num_slots ||
++	     key->crypto_cfg.crypto_mode != BLK_ENCRYPTION_MODE_AES_256_XTS ||
++	     !key->crypto_cfg.is_hw_wrapped ||
++	     !is_power_of_2(key->crypto_cfg.data_unit_size) ||
++	     key->crypto_cfg.data_unit_size < MINIMUM_DUN_SIZE ||
++	     key->crypto_cfg.data_unit_size > MAXIMUM_DUN_SIZE))
++		return -EINVAL;
++
+ 	if (!key) {
+ 		pr_err("Invalid/no key present\n");
+ 		return -EINVAL;
+@@ -84,8 +94,10 @@ static int ufshcd_crypto_qti_keyslot_program(struct blk_keyslot_manager *ksm,
+ 	get_mmio_data(&mmio_data, host);
+ 	err = crypto_qti_keyslot_program(&mmio_data, key, slot,
+ 					data_unit_mask, cap_idx);
+-	if (err)
++	if (err) {
++		ufshcd_crypto_handoff_stop("qti-key-operation", err);
+ 		pr_err("%s: failed with error %d\n", __func__, err);
++	}
+ 
+ 	ufshcd_release(hba);
+ out:
+@@ -117,6 +129,7 @@ static int ufshcd_crypto_qti_keyslot_evict(struct blk_keyslot_manager *ksm,
+ 	get_mmio_data(&mmio_data, host);
+ 	err = crypto_qti_keyslot_evict(&mmio_data, slot);
+ 	if (err) {
++		ufshcd_crypto_handoff_stop("qti-key-evict", err);
+ 		pr_err("%s: failed with error %d\n", __func__, err);
+ 	}
+ 
+@@ -148,8 +161,10 @@ static int ufshcd_crypto_qti_derive_raw_secret(struct blk_keyslot_manager *ksm,
+ 
+ 	err =  crypto_qti_derive_raw_secret(wrapped_key, wrapped_key_size,
+ 				secret, secret_size);
+-	if (err)
++	if (err) {
++		ufshcd_crypto_handoff_stop("qti-key-operation", err);
+ 		pr_err("%s: failed with error %d\n", __func__, err);
++	}
+ 
+ 	ufshcd_release(hba);
+ 	return err;
+@@ -185,6 +200,9 @@ ufshcd_find_blk_crypto_mode(union ufs_crypto_cap_entry cap)
+  */
+ int ufshcd_qti_hba_init_crypto_capabilities(struct ufs_hba *hba)
+ {
++	struct platform_device *pdev = to_platform_device(hba->dev);
++	struct resource *ufs_res, *ice_res;
++	u32 caps_end, ice_end;
+ 	int cap_idx;
+ 	int err = 0;
+ 	enum blk_crypto_mode_num blk_mode_num;
+@@ -196,15 +214,33 @@ int ufshcd_qti_hba_init_crypto_capabilities(struct ufs_hba *hba)
+ 	 */
+ 
+ 	if (!(ufshcd_readl(hba, REG_CONTROLLER_CAPABILITIES) &
+-	      MASK_CRYPTO_SUPPORT))
+-		goto out;
+-	if (!(hba->caps & UFSHCD_CAP_CRYPTO))
++	      MASK_CRYPTO_SUPPORT) || !(hba->caps & UFSHCD_CAP_CRYPTO)) {
++		err = ufshcd_crypto_handoff_enabled() ? -EOPNOTSUPP : 0;
+ 		goto out;
++	}
+ 
+ 	hba->crypto_capabilities.reg_val =
+ 			cpu_to_le32(ufshcd_readl(hba, REG_UFS_CCAP));
+ 	hba->crypto_cfg_register =
+ 		(u32)hba->crypto_capabilities.config_array_ptr * 0x100;
++	if (ufshcd_crypto_handoff_enabled()) {
++		ufs_res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
++						       "ufs_mem");
++		ice_res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
++						       "ufs_ice");
++		caps_end = REG_UFS_CRYPTOCAP +
++			hba->crypto_capabilities.num_crypto_cap * sizeof(__le32);
++		/* QTI uses ICE CFGE, not the standard configuration array. */
++		ice_end = 0x4040 + hba->crypto_capabilities.config_count *
++			0x80 + sizeof(__le32);
++		if (!ufs_res || !ice_res ||
++		    !hba->crypto_capabilities.num_crypto_cap ||
++		    caps_end > resource_size(ufs_res) ||
++		    ice_end > resource_size(ice_res)) {
++			err = -ERANGE;
++			goto out;
++		}
++	}
+ 	hba->crypto_cap_array =
+ 		devm_kcalloc(hba->dev, hba->crypto_capabilities.num_crypto_cap,
+ 			     sizeof(hba->crypto_cap_array[0]), GFP_KERNEL);
+@@ -242,6 +278,20 @@ int ufshcd_qti_hba_init_crypto_capabilities(struct ufs_hba *hba)
+ 				hba->crypto_cap_array[cap_idx].sdus_mask * 512;
+ 	}
+ 
++	if (ufshcd_crypto_handoff_enabled()) {
++		u32 units = hba->ksm.crypto_modes_supported[
++					BLK_ENCRYPTION_MODE_AES_256_XTS];
++
++		if (!(units & (512 | 4096))) {
++			err = -EOPNOTSUPP;
++			goto out;
++		}
++		dev_info(hba->dev,
++			 "R70: wrapped crypto caps=%u slots=%u XTS-units=%#x cfgptr=%#x\n",
++			 hba->crypto_capabilities.num_crypto_cap,
++			 hba->ksm.num_slots, units, hba->crypto_cfg_register);
++	}
++
+ 	return 0;
+ 
+ out:
+diff --git a/drivers/scsi/ufs/ufshcd-crypto.c b/drivers/scsi/ufs/ufshcd-crypto.c
+index 7604c07..33a1725 100644
+--- a/drivers/scsi/ufs/ufshcd-crypto.c
++++ b/drivers/scsi/ufs/ufshcd-crypto.c
+@@ -5,6 +5,7 @@
+ 
+ #include "ufshcd.h"
+ #include "ufshcd-crypto.h"
++#include <linux/ufs-crypto-handoff.h>
+ 
+ #undef CREATE_TRACE_POINTS
+ #include <trace/hooks/ufshcd.h>
+@@ -122,6 +123,9 @@ bool ufshcd_crypto_enable(struct ufs_hba *hba)
+ 	if (!(hba->caps & UFSHCD_CAP_CRYPTO))
+ 		return false;
+ 
++	/* Re-enabling after reset is outside one-shot adoption. */
++	ufshcd_crypto_handoff_stop("crypto-reenable", -EPERM);
++
+ 	/* Reset might clear all keys, so reprogram all the keys. */
+ 	if (hba->ksm.num_slots) {
+ 		int err = -EOPNOTSUPP;
+@@ -244,6 +248,10 @@ void ufshcd_init_crypto(struct ufs_hba *hba)
+ 	if (!(hba->caps & UFSHCD_CAP_CRYPTO))
+ 		return;
+ 
++	/* Stock slots are inherited; program only slots explicitly assigned. */
++	if (ufshcd_crypto_handoff_enabled())
++		return;
++
+ 	/* Clear all keyslots */
+ 	for (slot = 0; slot < hba->ksm.num_slots; slot++)
+ 		hba->ksm.ksm_ll_ops.keyslot_evict(&hba->ksm, NULL, slot);
+diff --git a/drivers/scsi/ufs/ufshcd.c b/drivers/scsi/ufs/ufshcd.c
+index e1eee66..5769257 100644
+--- a/drivers/scsi/ufs/ufshcd.c
++++ b/drivers/scsi/ufs/ufshcd.c
+@@ -15,6 +15,7 @@
+ #include <linux/of.h>
+ #include <linux/bitfield.h>
+ #include <linux/blk-pm.h>
++#include <linux/ufs-crypto-handoff.h>
+ #include <linux/blkdev.h>
+ #include "ufshcd.h"
+ #include "ufshcd-add-info.h"
+@@ -34,6 +35,85 @@
+ #undef CREATE_TRACE_POINTS
+ #include <trace/hooks/ufshcd.h>
+ 
++/*
++ * QUEST3S_KEXEC_ADOPT:
++ * After an EL1 kexec handoff the Qualcomm RPMh controller can no longer
++ * execute new commands, so every power/rail/clock vote issued from a driver
++ * probe is lost.  The loader can leave UFS powered and clocked
++ * (skip_storage_shutdown), in which case the target kernel must *adopt* the
++ * running controller instead of power-cycling and re-initialising it.
++ */
++static bool ufshcd_handoff_adopt __read_mostly = true;
++module_param_named(handoff_adopt, ufshcd_handoff_adopt, bool, 0644);
++MODULE_PARM_DESC(handoff_adopt,
++	"Adopt an already powered UFS controller after a kexec handoff");
++static bool ufshcd_handoff_adopted __read_mostly;
++
++/* Fixed boot-only spelling even though the composite is ufshcd-core.o. */
++static bool ufshcd_handoff_crypto_one_shot __read_mostly;
++__module_param_call("ufshcd.", handoff_crypto_one_shot, &param_ops_bool,
++		    &ufshcd_handoff_crypto_one_shot, 0444, -1, 0);
++MODULE_PARM_DESC(handoff_crypto_one_shot,
++	"Enable wrapped-key adoption with no recovery after a crypto failure");
++
++bool ufshcd_crypto_handoff_enabled(void)
++{
++	return ufshcd_handoff_crypto_one_shot;
++}
++EXPORT_SYMBOL_GPL(ufshcd_crypto_handoff_enabled);
++
++void ufshcd_crypto_handoff_stop(const char *stage, int err)
++{
++	if (!ufshcd_crypto_handoff_enabled())
++		return;
++
++	/* Retain stack, DMA buffers, clock votes and any caller-held KSM lock. */
++	pr_err("R70 crypto stop: %s err=%d; retaining state until deadman\n",
++	       stage, err);
++	might_sleep();
++	for (;;) {
++		set_current_state(TASK_UNINTERRUPTIBLE);
++		schedule();
++	}
++}
++EXPORT_SYMBOL_GPL(ufshcd_crypto_handoff_stop);
++
++/* Stable format=4 step values; only the initial async scan updates the byte. */
++enum ufs_handoff_probe_step {
++	UFS_HANDOFF_STEP_NONE = 0,
++	UFS_HANDOFF_STEP_ADOPT_LISTS = 1,
++	UFS_HANDOFF_STEP_LINK_STARTUP = 2,
++	UFS_HANDOFF_STEP_SKIP_INTERFACE = 3,
++	UFS_HANDOFF_STEP_NOP = 4,
++	UFS_HANDOFF_STEP_DEVICE_INIT = 5,
++	UFS_HANDOFF_STEP_DEVICE_PARAMS = 6,
++	UFS_HANDOFF_STEP_TUNE_UNIPRO = 7,
++	UFS_HANDOFF_STEP_SET_ACTIVE = 8,
++	UFS_HANDOFF_STEP_POWER_MODE = 9,
++	UFS_HANDOFF_STEP_POST_INIT = 10,
++	UFS_HANDOFF_STEP_PROBE_DONE = 11,
++	UFS_HANDOFF_STEP_ADD_WLUS = 12,
++	UFS_HANDOFF_STEP_DEVFREQ = 13,
++	UFS_HANDOFF_STEP_SCAN_LUNS = 14,
++	UFS_HANDOFF_STEP_SCAN_DONE = 15,
++};
++
++static u8 ufs_handoff_step;
++static atomic_t ufs_handoff_recoveries = ATOMIC_INIT(0);
++
++static void ufshcd_handoff_set_step(bool async, u8 step)
++{
++	if (async)
++		WRITE_ONCE(ufs_handoff_step, step);
++}
++
++bool ufshcd_handoff_adopt_enabled(void)
++{
++	return ufshcd_handoff_adopt;
++}
++EXPORT_SYMBOL_GPL(ufshcd_handoff_adopt_enabled);
++
++
+ #define UFSHCD_ENABLE_INTRS	(UTP_TRANSFER_REQ_COMPL |\
+ 				 UTP_TASK_REQ_COMPL |\
+ 				 UFSHCD_ERROR_MASK)
+@@ -2317,6 +2397,9 @@ int ufshcd_send_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
+ 	int ret;
+ 	unsigned long flags;
+ 
++	if (uic_cmd->command == UIC_CMD_DME_RESET)
++		ufshcd_crypto_handoff_stop("dme-reset", -EPERM);
++
+ 	if (hba->quirks & UFSHCD_QUIRK_BROKEN_UIC_CMD)
+ 		return 0;
+ 
+@@ -4509,6 +4592,9 @@ void ufshcd_hba_stop(struct ufs_hba *hba)
+ 	unsigned long flags;
+ 	int err;
+ 
++	/* No register or interrupt-state mutation before this guard. */
++	ufshcd_crypto_handoff_stop("hba-stop", -EPERM);
++
+ 	/*
+ 	 * Obtain the host lock to prevent that the controller is disabled
+ 	 * while the UFS interrupt handler is active on another CPU.
+@@ -4594,6 +4680,28 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
+ {
+ 	int ret;
+ 
++	if (ufshcd_handoff_adopt && !ufshcd_handoff_adopted) {
++		if (ufshcd_crypto_handoff_enabled()) {
++			u32 hce = ufshcd_readl(hba, REG_CONTROLLER_ENABLE);
++
++			/* Preserve HCE and the inherited crypto generation. */
++			if (!(hba->caps & UFSHCD_CAP_CRYPTO) ||
++			    !hba->ksm.num_slots ||
++			    (hce & (CONTROLLER_ENABLE | CRYPTO_GENERAL_ENABLE)) !=
++			    (CONTROLLER_ENABLE | CRYPTO_GENERAL_ENABLE)) {
++				dev_err(hba->dev, "R70: inherited crypto unavailable, HCE=%#x\n", hce);
++				ufshcd_crypto_handoff_stop("hba-adopt-crypto", -EOPNOTSUPP);
++			}
++		}
++		ufshcd_handoff_adopted = true;
++		dev_info(hba->dev,
++			 "handoff: adopting running controller, skip HCE\n");
++		ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
++		return 0;
++	}
++
++	ufshcd_crypto_handoff_stop("hba-reenable", -EPERM);
++
+ 	if (hba->quirks & UFSHCI_QUIRK_BROKEN_HCE) {
+ 		ufshcd_set_link_off(hba);
+ 		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+@@ -7119,6 +7227,9 @@ static int ufshcd_host_reset_and_restore(struct ufs_hba *hba)
+ {
+ 	int err;
+ 
++	ufshcd_crypto_handoff_stop("host-reset-restore", -EPERM);
++
++	atomic_inc(&ufs_handoff_recoveries);
+ 	ufshpb_reset_host(hba);
+ 	/*
+ 	 * Stop the host controller and complete the requests
+@@ -7161,6 +7272,8 @@ static int ufshcd_reset_and_restore(struct ufs_hba *hba)
+ 	unsigned long flags;
+ 	int retries = MAX_HOST_RESET_RETRIES;
+ 
++	ufshcd_crypto_handoff_stop("device-reset-restore", -EPERM);
++
+ 	/*
+ 	 * This is a fresh start, cache and clear saved error first,
+ 	 * in case new error generated during reset and restore.
+@@ -7936,6 +8049,8 @@ static int ufshcd_add_lus(struct ufs_hba *hba)
+ {
+ 	int ret;
+ 
++	/* Only the initial async scan calls this function. */
++	ufshcd_handoff_set_step(true, UFS_HANDOFF_STEP_ADD_WLUS);
+ 	/* Add required well known logical units to scsi mid layer */
+ 	ret = ufshcd_scsi_add_wlus(hba);
+ 	if (ret)
+@@ -7949,6 +8064,7 @@ static int ufshcd_add_lus(struct ufs_hba *hba)
+ 		hba->clk_scaling.saved_pwr_info.is_valid = true;
+ 		hba->clk_scaling.is_allowed = true;
+ 
++		ufshcd_handoff_set_step(true, UFS_HANDOFF_STEP_DEVFREQ);
+ 		ret = ufshcd_devfreq_init(hba);
+ 		if (ret)
+ 			goto out;
+@@ -7959,6 +8075,7 @@ static int ufshcd_add_lus(struct ufs_hba *hba)
+ 
+ 	ufs_bsg_probe(hba);
+ 	ufshpb_init(hba);
++	ufshcd_handoff_set_step(true, UFS_HANDOFF_STEP_SCAN_LUNS);
+ 	scsi_scan_host(hba->host);
+ 	pm_runtime_put_sync(hba->dev);
+ 
+@@ -7973,18 +8090,169 @@ out:
+  *
+  * Execute link-startup and verify device initialization
+  */
++/*
++ * QUEST3S handoff diagnostics: remember what the UFS probe chain returned so a
++ * kmod-only initramfs can read it back from /sys/kernel/ufs_handoff and encode
++ * the value into its reboot timing (there is no storage to log to).
++ */
++int ufs_handoff_link_rc = -9999;
++int ufs_handoff_probe_rc = -9999;
++/* Last marker, not a monotonic progress counter; core and variant share it. */
++int ufs_handoff_stage = -1;
++static atomic_t ufs_handoff_attempts = ATOMIC_INIT(0);
++static int ufs_handoff_platform_rc = -9999;
++static int ufs_handoff_scan_rc = -9999;
++static bool ufs_handoff_active;
++static bool ufs_handoff_link_tested;
++/* Result of pointing the adopted controller at this kernel's request lists. */
++static int ufs_handoff_adopt_lists_rc = -9999;
++EXPORT_SYMBOL_GPL(ufs_handoff_stage);
++EXPORT_SYMBOL_GPL(ufs_handoff_link_rc);
++EXPORT_SYMBOL_GPL(ufs_handoff_probe_rc);
++
++void ufshcd_handoff_probe_enter(void)
++{
++	atomic_inc(&ufs_handoff_attempts);
++	WRITE_ONCE(ufs_handoff_platform_rc, -EINPROGRESS);
++	WRITE_ONCE(ufs_handoff_active, true);
++}
++EXPORT_SYMBOL_GPL(ufshcd_handoff_probe_enter);
++
++void ufshcd_handoff_probe_exit(int ret)
++{
++	WRITE_ONCE(ufs_handoff_platform_rc, ret);
++	WRITE_ONCE(ufs_handoff_active, false);
++}
++EXPORT_SYMBOL_GPL(ufshcd_handoff_probe_exit);
++
++static ssize_t ufs_handoff_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE,
++		"format=4 stage=%d link=%d probe=%d attempts=%d active=%d platform_rc=%d scan=%d link_tested=%d adopt_lists=%d step=%d recoveries=%d\n",
++		READ_ONCE(ufs_handoff_stage), READ_ONCE(ufs_handoff_link_rc),
++		READ_ONCE(ufs_handoff_probe_rc), atomic_read(&ufs_handoff_attempts),
++		READ_ONCE(ufs_handoff_active), READ_ONCE(ufs_handoff_platform_rc),
++		READ_ONCE(ufs_handoff_scan_rc), READ_ONCE(ufs_handoff_link_tested),
++		READ_ONCE(ufs_handoff_adopt_lists_rc),
++		READ_ONCE(ufs_handoff_step), atomic_read(&ufs_handoff_recoveries));
++}
++
++static struct kobj_attribute ufs_handoff_attr =
++	__ATTR(ufs_handoff, 0444, ufs_handoff_show, NULL);
++
++static int __init ufs_handoff_sysfs_init(void)
++{
++	return sysfs_create_file(kernel_kobj, &ufs_handoff_attr.attr);
++}
++late_initcall(ufs_handoff_sysfs_init);
++
++/*
++ * QUEST3S_KEXEC_ADOPT: give the live controller this kernel's request lists.
++ *
++ * ufshcd_make_hba_operational() is the only code that programs
++ * REG_UTP_TRANSFER_REQ_LIST_BASE_* and REG_UTP_TASK_REQ_LIST_BASE_*, and it is
++ * reachable only from ufshcd_link_startup(), which the adopt path deliberately
++ * skips because the link is already up. Without this function the controller
++ * keeps fetching descriptors from the previous kernel's physical addresses
++ * while ufshcd_memory_alloc() has given us brand new utrdl/utmrdl, so every
++ * command would be rung against memory we do not own and nothing could ever
++ * complete. The adopt path also never enables transfer/task completion
++ * interrupts, since ufshcd_hba_enable() only unmasks UFSHCD_UIC_MASK.
++ *
++ * UTRLBA may only change while the list is stopped, and re-pointing the lists
++ * while the previous kernel still had transfers in flight would abandon those
++ * descriptors, so refuse the handover if either doorbell is non-empty rather
++ * than corrupt an in-flight transfer.
++ */
++static int ufshcd_handoff_adopt_lists(struct ufs_hba *hba)
++{
++	u32 tr_doorbell, tm_doorbell, reg;
++
++	/* Stop both lists before touching their base address registers. */
++	ufshcd_writel(hba, 0, REG_UTP_TASK_REQ_LIST_RUN_STOP);
++	ufshcd_writel(hba, 0, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP);
++	/* Ensure the stop lands before the doorbells are sampled. */
++	wmb();
++
++	tr_doorbell = ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
++	tm_doorbell = ufshcd_readl(hba, REG_UTP_TASK_REQ_DOOR_BELL);
++	if (tr_doorbell || tm_doorbell) {
++		dev_err(hba->dev,
++			"handoff: refusing list handover, doorbells busy (utrl=0x%08x utmrl=0x%08x)\n",
++			tr_doorbell, tm_doorbell);
++		return -EBUSY;
++	}
++
++	ufshcd_writel(hba, lower_32_bits(hba->utrdl_dma_addr),
++		      REG_UTP_TRANSFER_REQ_LIST_BASE_L);
++	ufshcd_writel(hba, upper_32_bits(hba->utrdl_dma_addr),
++		      REG_UTP_TRANSFER_REQ_LIST_BASE_H);
++	ufshcd_writel(hba, lower_32_bits(hba->utmrdl_dma_addr),
++		      REG_UTP_TASK_REQ_LIST_BASE_L);
++	ufshcd_writel(hba, upper_32_bits(hba->utmrdl_dma_addr),
++		      REG_UTP_TASK_REQ_LIST_BASE_H);
++	/* Base addresses must be visible before the lists are restarted. */
++	wmb();
++
++	reg = ufshcd_readl(hba, REG_CONTROLLER_STATUS);
++	if (ufshcd_get_lists_status(reg)) {
++		dev_err(hba->dev,
++			"handoff: controller not ready for list handover, status 0x%08x\n",
++			reg);
++		return -EIO;
++	}
++
++	if (ufshcd_is_intr_aggr_allowed(hba))
++		ufshcd_config_intr_aggr(hba, hba->nutrs - 1, INT_AGGR_DEF_TO);
++	else
++		ufshcd_disable_intr_aggr(hba);
++
++	/* Completion interrupts: ufshcd_hba_enable() unmasked only UIC. */
++	ufshcd_enable_intr(hba, UFSHCD_ENABLE_INTRS);
++	ufshcd_enable_run_stop_reg(hba);
++
++	dev_info(hba->dev,
++		 "handoff: adopted lists utrdl=%pad utmrdl=%pad status=0x%08x\n",
++		 &hba->utrdl_dma_addr, &hba->utmrdl_dma_addr, reg);
++	return 0;
++}
++
+ static int ufshcd_probe_hba(struct ufs_hba *hba, bool async)
+ {
+-	int ret;
++	int ret = 0;
+ 	unsigned long flags;
+ 	ktime_t start = ktime_get();
+ 
+ 	hba->ufshcd_state = UFSHCD_STATE_RESET;
+ 
+-	ret = ufshcd_link_startup(hba);
+-	if (ret)
+-		goto out;
++	if (async) {
++		WRITE_ONCE(ufs_handoff_link_tested, false);
++		WRITE_ONCE(ufs_handoff_link_rc, -9999);
++		WRITE_ONCE(ufs_handoff_adopt_lists_rc, -9999);
++		WRITE_ONCE(ufs_handoff_probe_rc, -9999);
++	}
++
++	/* A recovery reset has destroyed the inherited link; start it normally. */
++	if (ufshcd_handoff_adopt && async) {
++		/* Inherited state is not evidence of a tested link. */
++		ufshcd_handoff_set_step(async, UFS_HANDOFF_STEP_ADOPT_LISTS);
++		ret = ufshcd_handoff_adopt_lists(hba);
++		WRITE_ONCE(ufs_handoff_adopt_lists_rc, ret);
++		if (ret)
++			goto out;
++	} else {
++		ufshcd_handoff_set_step(async, UFS_HANDOFF_STEP_LINK_STARTUP);
++		ret = ufshcd_link_startup(hba);
++		if (async) {
++			WRITE_ONCE(ufs_handoff_link_rc, ret);
++			WRITE_ONCE(ufs_handoff_link_tested, true);
++		}
++		if (ret)
++			goto out;
++	}
+ 
++	ufshcd_handoff_set_step(async, UFS_HANDOFF_STEP_SKIP_INTERFACE);
+ 	if (hba->quirks & UFSHCD_QUIRK_SKIP_INTERFACE_CONFIGURATION)
+ 		goto out;
+ 
+@@ -7995,11 +8263,13 @@ static int ufshcd_probe_hba(struct ufs_hba *hba, bool async)
+ 	ufshcd_set_link_active(hba);
+ 
+ 	/* Verify device initialization by sending NOP OUT UPIU */
++	ufshcd_handoff_set_step(async, UFS_HANDOFF_STEP_NOP);
+ 	ret = ufshcd_verify_dev_init(hba);
+ 	if (ret)
+ 		goto out;
+ 
+ 	/* Initiate UFS initialization, and waiting until completion */
++	ufshcd_handoff_set_step(async, UFS_HANDOFF_STEP_DEVICE_INIT);
+ 	ret = ufshcd_complete_dev_init(hba);
+ 	if (ret)
+ 		goto out;
+@@ -8009,19 +8279,23 @@ static int ufshcd_probe_hba(struct ufs_hba *hba, bool async)
+ 	 * parameters are associated with UFS descriptors.
+ 	 */
+ 	if (async) {
++		ufshcd_handoff_set_step(async, UFS_HANDOFF_STEP_DEVICE_PARAMS);
+ 		ret = ufshcd_device_params_init(hba);
+ 		if (ret)
+ 			goto out;
+ 	}
+ 
++	ufshcd_handoff_set_step(async, UFS_HANDOFF_STEP_TUNE_UNIPRO);
+ 	ufshcd_tune_unipro_params(hba);
+ 
+ 	/* UFS device is also active now */
++	ufshcd_handoff_set_step(async, UFS_HANDOFF_STEP_SET_ACTIVE);
+ 	ufshcd_set_ufs_dev_active(hba);
+ 	ufshcd_force_reset_auto_bkops(hba);
+ 
+ 	/* Gear up to HS gear if supported */
+ 	if (hba->max_pwr_info.is_valid) {
++		ufshcd_handoff_set_step(async, UFS_HANDOFF_STEP_POWER_MODE);
+ 		/*
+ 		 * Set the right value to bRefClkFreq before attempting to
+ 		 * switch to HS gears.
+@@ -8043,6 +8317,7 @@ static int ufshcd_probe_hba(struct ufs_hba *hba, bool async)
+ 	 * Note: Error handler may issue the device reset hence resetting
+ 	 * bActiveICCLevel as well so it is always safe to set this here.
+ 	 */
++	ufshcd_handoff_set_step(async, UFS_HANDOFF_STEP_POST_INIT);
+ 	ufshcd_set_active_icc_lvl(hba);
+ 
+ 	ufshcd_wb_config(hba);
+@@ -8053,6 +8328,11 @@ static int ufshcd_probe_hba(struct ufs_hba *hba, bool async)
+ 
+ 	trace_android_rvh_ufs_complete_init(hba);
+ out:
++	if (async) {
++		WRITE_ONCE(ufs_handoff_probe_rc, ret);
++		if (!ret)
++			ufshcd_handoff_set_step(async, UFS_HANDOFF_STEP_PROBE_DONE);
++	}
+ 	spin_lock_irqsave(hba->host->host_lock, flags);
+ 	if (ret)
+ 		hba->ufshcd_state = UFSHCD_STATE_ERROR;
+@@ -8086,6 +8366,10 @@ static void ufshcd_async_scan(void *data, async_cookie_t cookie)
+ 	/* Probe and add UFS logical units  */
+ 	ret = ufshcd_add_lus(hba);
+ out:
++	/* A failed operation keeps its step and exact signed/raw OCS result. */
++	if (!ret)
++		ufshcd_handoff_set_step(true, UFS_HANDOFF_STEP_SCAN_DONE);
++	WRITE_ONCE(ufs_handoff_scan_rc, ret);
+ 	/*
+ 	 * If we failed to initialize the device or the device is not
+ 	 * present, turn off the power/clocks etc.
+@@ -8481,35 +8765,46 @@ static int ufshcd_hba_init(struct ufs_hba *hba)
+ 	int err;
+ 
+ 	/*
+-	 * Handle host controller power separately from the UFS device power
+-	 * rails as it will help controlling the UFS host controller power
+-	 * collapse easily which is different than UFS device power collapse.
+-	 * Also, enable the host controller power before we go ahead with rest
+-	 * of the initialization here.
++	 * QUEST3S_KEXEC_ADOPT: rails and clocks are already up (userspace forced
++	 * the controller into HPM with power/control=on and the loader skipped
++	 * the UFS shutdown).  Re-voting them through RPMh cannot work after a
++	 * handoff, so only skip the *enable* votes; the get/init steps below are
++	 * needed because ufs_qcom_init() sets up the register mappings and reads
++	 * the controller revision.
+ 	 */
++	if (ufshcd_handoff_adopt)
++		dev_info(hba->dev,
++			 "handoff: adopting powered controller, skip power votes\n");
++
+ 	err = ufshcd_init_hba_vreg(hba);
+ 	if (err)
+ 		goto out;
+ 
+-	err = ufshcd_setup_hba_vreg(hba, true);
+-	if (err)
+-		goto out;
++	if (!ufshcd_handoff_adopt) {
++		err = ufshcd_setup_hba_vreg(hba, true);
++		if (err)
++			goto out;
++	}
+ 
+ 	err = ufshcd_init_clocks(hba);
+ 	if (err)
+ 		goto out_disable_hba_vreg;
+ 
+-	err = ufshcd_setup_clocks(hba, true);
+-	if (err)
+-		goto out_disable_hba_vreg;
++	if (!ufshcd_handoff_adopt) {
++		err = ufshcd_setup_clocks(hba, true);
++		if (err)
++			goto out_disable_hba_vreg;
++	}
+ 
+ 	err = ufshcd_init_vreg(hba);
+ 	if (err)
+ 		goto out_disable_clks;
+ 
+-	err = ufshcd_setup_vreg(hba, true);
+-	if (err)
+-		goto out_disable_clks;
++	if (!ufshcd_handoff_adopt) {
++		err = ufshcd_setup_vreg(hba, true);
++		if (err)
++			goto out_disable_clks;
++	}
+ 
+ 	err = ufshcd_variant_hba_init(hba);
+ 	if (err)
+@@ -8787,6 +9082,10 @@ static int ufshcd_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
+ 	enum ufs_dev_pwr_mode req_dev_pwr_mode;
+ 	enum uic_link_state req_link_state;
+ 
++	/* Keep the adopted crypto generation powered for this one attempt. */
++	if (ufshcd_crypto_handoff_enabled())
++		return -EBUSY;
++
+ 	hba->pm_op_in_progress = 1;
+ 	if (!ufshcd_is_shutdown_pm(pm_op)) {
+ 		pm_lvl = ufshcd_is_runtime_pm(pm_op) ?
+@@ -9246,6 +9545,7 @@ EXPORT_SYMBOL(ufshcd_shutdown);
+  */
+ void ufshcd_remove(struct ufs_hba *hba)
+ {
++	ufshcd_crypto_handoff_stop("hba-remove", -EPERM);
+ 	ufs_bsg_remove(hba);
+ 	ufshpb_remove(hba);
+ 	ufs_sysfs_remove_nodes(hba->dev);
+@@ -9371,11 +9671,13 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 	hba->irq = irq;
+ 	hba->vps = &ufs_hba_vps;
+ 
++	ufs_handoff_stage = 1;
+ 	err = ufshcd_hba_init(hba);
+ 	if (err)
+ 		goto out_error;
+ 
+ 	/* Read capabilities registers */
++	ufs_handoff_stage = 2;
+ 	err = ufshcd_hba_capabilities(hba);
+ 	if (err)
+ 		goto out_disable;
+@@ -9397,6 +9699,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 	}
+ 
+ 	/* Allocate memory for host memory space */
++	ufs_handoff_stage = 3;
+ 	err = ufshcd_memory_alloc(hba);
+ 	if (err) {
+ 		dev_err(hba->dev, "Memory allocation failed\n");
+@@ -9459,6 +9762,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 	ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
+ 
+ 	/* IRQ registration */
++	ufs_handoff_stage = 4;
+ 	err = devm_request_irq(dev, irq, ufshcd_intr, IRQF_SHARED, UFSHCD, hba);
+ 	if (err) {
+ 		dev_err(hba->dev, "request irq failed\n");
+@@ -9467,6 +9771,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 		hba->is_irq_enabled = true;
+ 	}
+ 
++	ufs_handoff_stage = 5;
+ 	err = scsi_add_host(host, hba->dev);
+ 	if (err) {
+ 		dev_err(hba->dev, "scsi_add_host failed\n");
+@@ -9500,12 +9805,14 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 		goto free_tmf_queue;
+ 	}
+ 
+-	/* Reset the attached device */
+-	ufshcd_vops_device_reset(hba);
++	/* Reset the attached device (skip: the device is already alive) */
++	if (!ufshcd_handoff_adopt)
++		ufshcd_vops_device_reset(hba);
+ 
+ 	ufshcd_init_crypto(hba);
+ 
+ 	/* Host controller enable */
++	ufs_handoff_stage = 6;
+ 	err = ufshcd_hba_enable(hba);
+ 	if (err) {
+ 		dev_err(hba->dev, "Host controller enable failed\n");
+diff --git a/drivers/scsi/ufs/ufshcd.h b/drivers/scsi/ufs/ufshcd.h
+index 3a94897..58ec42f 100644
+--- a/drivers/scsi/ufs/ufshcd.h
++++ b/drivers/scsi/ufs/ufshcd.h
+@@ -1062,6 +1062,9 @@ static inline void ufshcd_rmwl(struct ufs_hba *hba, u32 mask, u32 val, u32 reg)
+ int ufshcd_alloc_host(struct device *, struct ufs_hba **);
+ void ufshcd_dealloc_host(struct ufs_hba *);
+ int ufshcd_hba_enable(struct ufs_hba *hba);
++bool ufshcd_handoff_adopt_enabled(void);
++void ufshcd_handoff_probe_enter(void);
++void ufshcd_handoff_probe_exit(int ret);
+ int ufshcd_init(struct ufs_hba * , void __iomem * , unsigned int);
+ int ufshcd_link_recovery(struct ufs_hba *hba);
+ int ufshcd_make_hba_operational(struct ufs_hba *hba);
+diff --git a/drivers/usb/dwc3/dwc3-msm-core.c b/drivers/usb/dwc3/dwc3-msm-core.c
+index ebbd7ca..8028b63 100644
+--- a/drivers/usb/dwc3/dwc3-msm-core.c
++++ b/drivers/usb/dwc3/dwc3-msm-core.c
+@@ -3148,10 +3148,21 @@ void dwc3_msm_notify_event(struct dwc3 *dwc,
+ 	}
+ }
+ 
++static bool dwc3_msm_handoff_adopt __read_mostly = true;
++module_param_named(handoff_adopt, dwc3_msm_handoff_adopt, bool, 0644);
++MODULE_PARM_DESC(handoff_adopt,
++	"Adopt the live USB controller instead of resetting it after a kexec handoff");
++
+ static void dwc3_msm_block_reset(struct dwc3_msm *mdwc, bool core_reset)
+ {
+ 	int ret  = 0;
+ 
++	if (core_reset && dwc3_msm_handoff_adopt) {
++		dev_info(mdwc->dev,
++			 "handoff: keep live USB controller, skip core reset\n");
++		core_reset = false;
++	}
++
+ 	if (core_reset) {
+ 		ret = dwc3_msm_link_clk_reset(mdwc, 1);
+ 		if (ret)
+@@ -5171,18 +5182,22 @@ static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
+ 	if (mdwc->dwc3)
+ 		return 0;
+ 
+-	ret = usb_phy_init(mdwc->hs_phy);
+-	if (ret) {
+-		dev_err(mdwc->dev, "failed to init HS PHY\n");
+-		goto err;
+-	}
+-
+-	if (dwc3_msm_get_max_speed(mdwc) >= USB_SPEED_SUPER) {
+-		ret = usb_phy_init(mdwc->ss_phy);
++	if (dwc3_msm_handoff_adopt) {
++		dev_info(mdwc->dev, "handoff: reuse live USB PHYs, skip usb_phy_init\n");
++	} else {
++		ret = usb_phy_init(mdwc->hs_phy);
+ 		if (ret) {
+-			dev_err(mdwc->dev, "failed to init SS PHY\n");
++			dev_err(mdwc->dev, "failed to init HS PHY\n");
+ 			goto err;
+ 		}
++
++		if (dwc3_msm_get_max_speed(mdwc) >= USB_SPEED_SUPER) {
++			ret = usb_phy_init(mdwc->ss_phy);
++			if (ret) {
++				dev_err(mdwc->dev, "failed to init SS PHY\n");
++				goto err;
++			}
++		}
+ 	}
+ 
+ 	/* Assumes dwc3 is the first DT child of dwc3-msm */
+diff --git a/include/linux/regulator/machine.h b/include/linux/regulator/machine.h
+index 8a56f03..7ca0bdf 100644
+--- a/include/linux/regulator/machine.h
++++ b/include/linux/regulator/machine.h
+@@ -248,10 +248,21 @@ struct regulator_init_data {
+ 
+ #ifdef CONFIG_REGULATOR
+ void regulator_has_full_constraints(void);
++/*
++ * True when this kernel adopted an already-powered SoC (EL1 kexec handoff).
++ * In that mode no code path may lower or disable a shared rail, because the
++ * votes holding live hardware up were made by the previous kernel and are
++ * invisible here. Set via the regulator_handoff= kernel command line option.
++ */
++bool regulator_in_handoff_mode(void);
+ #else
+ static inline void regulator_has_full_constraints(void)
+ {
+ }
++static inline bool regulator_in_handoff_mode(void)
++{
++	return false;
++}
+ #endif
+ 
+ static inline int regulator_suspend_prepare(suspend_state_t state)
+diff --git a/include/linux/ufs-crypto-handoff.h b/include/linux/ufs-crypto-handoff.h
+new file mode 100644
+index 0000000..554bd7b
+--- /dev/null
++++ b/include/linux/ufs-crypto-handoff.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_UFS_CRYPTO_HANDOFF_H
++#define _LINUX_UFS_CRYPTO_HANDOFF_H
++
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++#if IS_REACHABLE(CONFIG_SCSI_UFSHCD)
++bool ufshcd_crypto_handoff_enabled(void);
++/* Sleepable callers only.  In one-shot mode this retains the caller forever. */
++void ufshcd_crypto_handoff_stop(const char *stage, int err);
++#else
++static inline bool ufshcd_crypto_handoff_enabled(void)
++{
++	return false;
++}
++static inline void ufshcd_crypto_handoff_stop(const char *stage, int err)
++{
++}
++#endif
++
++#endif /* _LINUX_UFS_CRYPTO_HANDOFF_H */

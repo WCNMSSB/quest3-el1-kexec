@@ -1,0 +1,1471 @@
+From b53504cfda401b87a7f84351086afaae5843f658 Mon Sep 17 00:00:00 2001
+From: Quest3 Handoff Port <port@localhost>
+Date: Sat, 19 Dec 2026 17:05:22 +0800
+Subject: [PATCH 2/8] quest3: diagnostic SDAM checkpoints and module loader
+ version bypass (port from R73)
+
+---
+ block/partitions/core.c                |   2 +
+ drivers/base/base.h                    |   1 +
+ drivers/base/dd.c                      |  86 ++++
+ drivers/base/platform.c                |   6 +
+ drivers/nvmem/qcom-spmi-sdam.c         |   3 +
+ fs/exec.c                              |   2 +
+ include/linux/r71_checkpoint.h         | 340 +++++++++++++++
+ include/linux/r73_storage_checkpoint.h |  10 +
+ include/linux/r73_storage_sites.h      |  59 +++
+ kernel/Makefile                        |   2 +
+ kernel/module.c                        |  60 ++-
+ kernel/r71-checkpoint.c                | 566 +++++++++++++++++++++++++
+ kernel/sched/walt/walt_cfs.c           |   2 +-
+ 13 files changed, 1124 insertions(+), 15 deletions(-)
+ create mode 100644 include/linux/r71_checkpoint.h
+ create mode 100644 include/linux/r73_storage_checkpoint.h
+ create mode 100644 include/linux/r73_storage_sites.h
+ create mode 100644 kernel/r71-checkpoint.c
+
+diff --git a/block/partitions/core.c b/block/partitions/core.c
+index 45fe431..b448352 100644
+--- a/block/partitions/core.c
++++ b/block/partitions/core.c
+@@ -10,6 +10,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/blktrace_api.h>
+ #include <linux/raid/detect.h>
++#include <linux/r73_storage_sites.h>
+ #include "check.h"
+ 
+ static int (*check_part[])(struct parsed_partitions *) = {
+@@ -478,6 +479,7 @@ static struct hd_struct *add_partition(struct gendisk *disk, int partno,
+ 
+ 	/* everything is up and running, commence */
+ 	rcu_assign_pointer(ptbl->part[partno], p);
++	r73_storage_partition(ddev, p);
+ 
+ 	/* suppress uevent if the disk suppresses it */
+ 	if (!dev_get_uevent_suppress(ddev))
+diff --git a/drivers/base/base.h b/drivers/base/base.h
+index 91cfb84..88b1e3e 100644
+--- a/drivers/base/base.h
++++ b/drivers/base/base.h
+@@ -134,6 +134,7 @@ extern void device_release_driver_internal(struct device *dev,
+ 
+ extern void driver_detach(struct device_driver *drv);
+ extern int driver_probe_device(struct device_driver *drv, struct device *dev);
++void quest_ufs_bind_trace(struct device *dev, unsigned int stage, int rc);
+ extern void driver_deferred_probe_del(struct device *dev);
+ extern void device_set_deferred_probe_reason(const struct device *dev,
+ 					     struct va_format *vaf);
+diff --git a/drivers/base/dd.c b/drivers/base/dd.c
+index 118b7d3..86c0906 100644
+--- a/drivers/base/dd.c
++++ b/drivers/base/dd.c
+@@ -28,10 +28,71 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/pinctrl/devinfo.h>
+ #include <linux/slab.h>
++#include <linux/kobject.h>
++#include <linux/platform_device.h>
++#ifndef __GENKSYMS__
++#include <linux/r73_storage_sites.h>
++#endif
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
+ 
+ #include "base.h"
+ #include "power/power.h"
+ 
++/*
++ * Read-only binding diagnostics for the handoff UFS controller.
++ * Stages 1..12 belong to really_probe(); 20..22 to platform_drv_probe().
++ * Stage 0 updates only the return code, retaining a nested failure stage.
++ */
++static DEFINE_SPINLOCK(quest_ufs_bind_lock);
++static unsigned int quest_ufs_bind_stage;
++static int quest_ufs_bind_rc = -9999;
++static unsigned int quest_ufs_bind_attempts;
++
++void quest_ufs_bind_trace(struct device *dev, unsigned int stage, int rc)
++{
++	unsigned long flags;
++
++	if (dev->bus != &platform_bus_type ||
++	    strcmp(dev_name(dev), "1d84000.ufshc"))
++		return;
++
++	spin_lock_irqsave(&quest_ufs_bind_lock, flags);
++	if (stage)
++		quest_ufs_bind_stage = stage;
++	if (stage == 1)
++		quest_ufs_bind_attempts++;
++	quest_ufs_bind_rc = rc;
++	spin_unlock_irqrestore(&quest_ufs_bind_lock, flags);
++}
++
++static ssize_t ufs_bind_handoff_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	unsigned long flags;
++	unsigned int stage, attempts;
++	int rc;
++
++	spin_lock_irqsave(&quest_ufs_bind_lock, flags);
++	stage = quest_ufs_bind_stage;
++	rc = quest_ufs_bind_rc;
++	attempts = quest_ufs_bind_attempts;
++	spin_unlock_irqrestore(&quest_ufs_bind_lock, flags);
++
++	return sysfs_emit(buf, "format=1 stage=%u rc=%d attempts=%u\n",
++			  stage, rc, attempts);
++}
++
++static struct kobj_attribute ufs_bind_handoff_attr =
++	__ATTR_RO(ufs_bind_handoff);
++
++static int __init quest_ufs_bind_trace_init(void)
++{
++	return sysfs_create_file(kernel_kobj, &ufs_bind_handoff_attr.attr);
++}
++late_initcall(quest_ufs_bind_trace_init);
++
+ /*
+  * Deferred Probe infrastructure.
+  *
+@@ -380,6 +441,8 @@ static void driver_bound(struct device *dev)
+ 	driver_deferred_probe_del(dev);
+ 	driver_deferred_probe_trigger();
+ 
++	r73_storage_driver_bound(dev);
++
+ 	if (dev->bus)
+ 		blocking_notifier_call_chain(&dev->bus->p->bus_notifier,
+ 					     BUS_NOTIFY_BOUND_DRIVER, dev);
+@@ -501,7 +564,9 @@ static int really_probe(struct device *dev, struct device_driver *drv)
+ 	bool test_remove = IS_ENABLED(CONFIG_DEBUG_TEST_DRIVER_REMOVE) &&
+ 			   !drv->suppress_bind_attrs;
+ 
++	quest_ufs_bind_trace(dev, 1, -EINPROGRESS);
+ 	if (defer_all_probes) {
++		quest_ufs_bind_trace(dev, 2, ret);
+ 		/*
+ 		 * Value of defer_all_probes can be set only by
+ 		 * device_block_probing() which, in turn, will call
+@@ -512,7 +577,9 @@ static int really_probe(struct device *dev, struct device_driver *drv)
+ 		return ret;
+ 	}
+ 
++	quest_ufs_bind_trace(dev, 3, -EINPROGRESS);
+ 	ret = device_links_check_suppliers(dev);
++	quest_ufs_bind_trace(dev, 0, ret);
+ 	if (ret == -EPROBE_DEFER)
+ 		driver_deferred_probe_add_trigger(dev, local_trigger_count);
+ 	if (ret)
+@@ -524,6 +591,7 @@ static int really_probe(struct device *dev, struct device_driver *drv)
+ 	if (!list_empty(&dev->devres_head)) {
+ 		dev_crit(dev, "Resources present before probing\n");
+ 		ret = -EBUSY;
++		quest_ufs_bind_trace(dev, 4, ret);
+ 		goto done;
+ 	}
+ 
+@@ -531,17 +599,23 @@ re_probe:
+ 	dev->driver = drv;
+ 
+ 	/* If using pinctrl, bind pins now before probing */
++	quest_ufs_bind_trace(dev, 5, -EINPROGRESS);
+ 	ret = pinctrl_bind_pins(dev);
++	quest_ufs_bind_trace(dev, 0, ret);
+ 	if (ret)
+ 		goto pinctrl_bind_failed;
+ 
+ 	if (dev->bus->dma_configure) {
++		quest_ufs_bind_trace(dev, 6, -EINPROGRESS);
+ 		ret = dev->bus->dma_configure(dev);
++		quest_ufs_bind_trace(dev, 0, ret);
+ 		if (ret)
+ 			goto probe_failed;
+ 	}
+ 
++	quest_ufs_bind_trace(dev, 7, -EINPROGRESS);
+ 	ret = driver_sysfs_add(dev);
++	quest_ufs_bind_trace(dev, 0, ret);
+ 	if (ret) {
+ 		pr_err("%s: driver_sysfs_add(%s) failed\n",
+ 		       __func__, dev_name(dev));
+@@ -549,29 +623,39 @@ re_probe:
+ 	}
+ 
+ 	if (dev->pm_domain && dev->pm_domain->activate) {
++		quest_ufs_bind_trace(dev, 8, -EINPROGRESS);
+ 		ret = dev->pm_domain->activate(dev);
++		quest_ufs_bind_trace(dev, 0, ret);
+ 		if (ret)
+ 			goto probe_failed;
+ 	}
+ 
+ 	if (dev->bus->probe) {
++		quest_ufs_bind_trace(dev, 9, -EINPROGRESS);
+ 		ret = dev->bus->probe(dev);
++		quest_ufs_bind_trace(dev, 0, ret);
+ 		if (ret)
+ 			goto probe_failed;
+ 	} else if (drv->probe) {
++		quest_ufs_bind_trace(dev, 9, -EINPROGRESS);
+ 		ret = drv->probe(dev);
++		quest_ufs_bind_trace(dev, 0, ret);
+ 		if (ret)
+ 			goto probe_failed;
+ 	}
+ 
++	quest_ufs_bind_trace(dev, 10, -EINPROGRESS);
+ 	ret = device_add_groups(dev, drv->dev_groups);
++	quest_ufs_bind_trace(dev, 0, ret);
+ 	if (ret) {
+ 		dev_err(dev, "device_add_groups() failed\n");
+ 		goto dev_groups_failed;
+ 	}
+ 
+ 	if (dev_has_sync_state(dev)) {
++		quest_ufs_bind_trace(dev, 11, -EINPROGRESS);
+ 		ret = device_create_file(dev, &dev_attr_state_synced);
++		quest_ufs_bind_trace(dev, 0, ret);
+ 		if (ret) {
+ 			dev_err(dev, "state_synced sysfs add failed\n");
+ 			goto dev_sysfs_state_synced_failed;
+@@ -608,7 +692,9 @@ re_probe:
+ 	if (dev->pm_domain && dev->pm_domain->sync)
+ 		dev->pm_domain->sync(dev);
+ 
++	quest_ufs_bind_trace(dev, 12, -EINPROGRESS);
+ 	driver_bound(dev);
++	quest_ufs_bind_trace(dev, 0, 0);
+ 	ret = 1;
+ 	pr_debug("bus: '%s': %s: bound device %s to driver %s\n",
+ 		 drv->bus->name, __func__, dev_name(dev), drv->name);
+diff --git a/drivers/base/platform.c b/drivers/base/platform.c
+index e7749a9..7660fa4 100644
+--- a/drivers/base/platform.c
++++ b/drivers/base/platform.c
+@@ -749,16 +749,22 @@ static int platform_drv_probe(struct device *_dev)
+ 	struct platform_device *dev = to_platform_device(_dev);
+ 	int ret;
+ 
++	quest_ufs_bind_trace(_dev, 20, -EINPROGRESS);
+ 	ret = of_clk_set_defaults(_dev->of_node, false);
++	quest_ufs_bind_trace(_dev, 0, ret);
+ 	if (ret < 0)
+ 		return ret;
+ 
++	quest_ufs_bind_trace(_dev, 21, -EINPROGRESS);
+ 	ret = dev_pm_domain_attach(_dev, true);
++	quest_ufs_bind_trace(_dev, 0, ret);
+ 	if (ret)
+ 		goto out;
+ 
+ 	if (drv->probe) {
++		quest_ufs_bind_trace(_dev, 22, -EINPROGRESS);
+ 		ret = drv->probe(dev);
++		quest_ufs_bind_trace(_dev, 0, ret);
+ 		if (ret)
+ 			dev_pm_domain_detach(_dev, true);
+ 	}
+diff --git a/drivers/nvmem/qcom-spmi-sdam.c b/drivers/nvmem/qcom-spmi-sdam.c
+index 844f54d..17ef0dc 100644
+--- a/drivers/nvmem/qcom-spmi-sdam.c
++++ b/drivers/nvmem/qcom-spmi-sdam.c
+@@ -9,6 +9,7 @@
+ #include <linux/of_platform.h>
+ #include <linux/nvmem-provider.h>
+ #include <linux/regmap.h>
++#include <linux/r71_checkpoint.h>
+ 
+ #define SDAM_MEM_START			0x40
+ #define REGISTER_MAP_ID			0x40
+@@ -156,6 +157,8 @@ static int sdam_probe(struct platform_device *pdev)
+ 			PTR_ERR(nvmem));
+ 		return -ENXIO;
+ 	}
++	/* Optional diagnostics: never change a successful provider probe result. */
++	r71_checkpoint_provider(&pdev->dev, nvmem);
+ 	dev_dbg(&pdev->dev,
+ 		"SDAM base=%#x size=%u registered successfully\n",
+ 		sdam->base, sdam->size);
+diff --git a/fs/exec.c b/fs/exec.c
+index 6a0a5da..d33ec65 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include <linux/kernel_read_file.h>
++#include <linux/r71_checkpoint.h>
+ #include <linux/slab.h>
+ #include <linux/file.h>
+ #include <linux/fdtable.h>
+@@ -1857,6 +1858,7 @@ static int bprm_execve(struct linux_binprm *bprm,
+ 	task_numa_free(current, false);
+ 	if (displaced)
+ 		put_files_struct(displaced);
++	r71_checkpoint_exec(filename->name);
+ 	return retval;
+ 
+ out:
+diff --git a/include/linux/r71_checkpoint.h b/include/linux/r71_checkpoint.h
+new file mode 100644
+index 0000000..a1c403e
+--- /dev/null
++++ b/include/linux/r71_checkpoint.h
+@@ -0,0 +1,340 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_R71_CHECKPOINT_H
++#define _LINUX_R71_CHECKPOINT_H
++#ifndef R71_CHECKPOINT_HOST_TEST
++#include <linux/types.h>
++#endif
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef R71_CHECKPOINT_ABI_H
++#define R71_CHECKPOINT_ABI_H
++/* Byte-array wire ABI; do not send a native C struct. All integers LE. */
++#define R71_PROC_PATH "/proc/r71_checkpoint"
++#define R71_ARM_LENGTH 72
++#define R71_ARM_VERSION 2
++#define R71_ARM_MAX_NS 5000000000ULL
++#define R71_RECORD_LENGTH 16
++#define R71_RECORD_MAGIC 0x71
++#define R71_RECORD_VERSION 1
++#define R71_SDAM_OFFSET 0x6d
++#define R71_MODULE_NONE 0
++#define R71_MODULE_UNKNOWN 65535
++#define R71_RESULT_PENDING (-32768)
++#define R71_RESULT_UNREPRESENTABLE (-32767)
++#define R71_EVENT_ARMED 1
++#define R71_EVENT_EXEC_OK 2
++#define R71_EVENT_FINIT_ENTER 3
++#define R71_EVENT_FINIT_RETURN 4
++#define R71_EVENT_FIRST_ERROR 5
++#define R71_EVENT_EXHAUSTED 6
++#define R71_EVENT_ARM_ENTERED 7 /* provider pinned, exact d1 confirmed; before activation */
++#define R71_EVENT_ARM_ACTIVE 8 /* r71_activate() published armed=true */
++#define R71_EVENT_ARM_FAILED 9 /* window owned, arm failed; result = -errno */
++#define R71_EVENT_EXEC_UNARMED 10 /* PID1 /init exec success while in the ARM_FAILED state */
++/* EOWNERDEAD: write() returns -130 for every owned arm failure and never otherwise. */
++#define R71_ARM_ERRNO_OWNED 130
++#define R71_FLAG_EXEC_OK 0x01
++#define R71_FLAG_FILE_ID 0x02
++#define R71_FLAG_INTERNAL_ID 0x04
++#define R71_FLAG_OVERLAP 0x08
++#define R71_FLAG_GAP 0x10
++#define R71_FLAG_EXHAUSTED 0x20
++#define R71_FLAG_FIRST_ERROR 0x40
++#define R71_FLAG_UNREPRESENTABLE 0x80
++#endif
++
++struct device;
++struct nvmem_device;
++struct file;
++/* Stack-owned, numeric identity only. Never retain module/file/name pointers. */
++struct r71_checkpoint_call {
++	u16 cookie;
++	u16 module;
++	u8 identity;
++	bool tracked;
++};
++void r71_checkpoint_exec(const char *filename);
++void r71_checkpoint_enter(struct r71_checkpoint_call *call);
++void r71_checkpoint_file(struct r71_checkpoint_call *call, struct file *file);
++void r71_checkpoint_name(struct r71_checkpoint_call *call, const char *name);
++void r71_checkpoint_return(struct r71_checkpoint_call *call, int result);
++void r71_checkpoint_provider(struct device *dev, struct nvmem_device *nvmem);
++
++/* BEGIN GENERATED R71 DICTIONARY */
++/* Generated by generate_dictionary.py; exact frozen packaged identities. */
++#define R71_DICTIONARY_SHA256_HEX "a7abe9f1044e2d58e00cc84182bbc2dca9fda554dc0091dd697e01b7847ad366"
++#define R71_DICTIONARY_COUNT 262
++#ifdef R71_CHECKPOINT_DEFINE_DICTIONARY
++const u8 r71_checkpoint_dictionary_sha256[32] = {
++	0xa7, 0xab, 0xe9, 0xf1, 0x04, 0x4e, 0x2d, 0x58, 0xe0, 0x0c, 0xc8, 0x41, 0x82, 0xbb, 0xc2, 0xdc, 0xa9, 0xfd, 0xa5, 0x54, 0xdc, 0x00, 0x91, 0xdd, 0x69, 0x7e, 0x01, 0xb7, 0x84, 0x7a, 0xd3, 0x66
++};
++static const struct r71_dictionary_entry {
++	u16 id;
++	const char *file;
++	const char *internal;
++} r71_dictionary[] = {
++	{ 1, "adsp_loader_dlkm.ko", "adsp_loader_dlkm" },
++	{ 2, "ak09973.ko", "ak09973" },
++	{ 3, "altmode-glink.ko", "altmode_glink" },
++	{ 4, "arm_smmu.ko", "arm_smmu" },
++	{ 5, "audio_pkt_dlkm.ko", "audio_pkt_dlkm" },
++	{ 6, "audio_prm_dlkm.ko", "audio_prm_dlkm" },
++	{ 7, "audpkt_ion_dlkm.ko", "audpkt_ion_dlkm" },
++	{ 8, "bam_dma.ko", "bam_dma" },
++	{ 9, "bcl_pmic5.ko", "bcl_pmic5" },
++	{ 10, "bcl_soc.ko", "bcl_soc" },
++	{ 11, "blu_fw_driver.ko", "blu_fw_driver" },
++	{ 12, "boot_stats.ko", "boot_stats" },
++	{ 13, "bq27xxx_battery.ko", "bq27xxx_battery" },
++	{ 14, "bq27xxx_battery_i2c.ko", "bq27xxx_battery_i2c" },
++	{ 15, "bt_fm_slim.ko", "bt_fm_slim" },
++	{ 16, "btpower.ko", "btpower" },
++	{ 17, "bwmon.ko", "bwmon" },
++	{ 18, "bwprof.ko", "bwprof" },
++	{ 19, "camcc-anorak.ko", "camcc_anorak" },
++	{ 20, "camera.ko", "camera" },
++	{ 21, "cdc_ether.ko", "cdc_ether" },
++	{ 22, "cdc_ncm.ko", "cdc_ncm" },
++	{ 23, "cdc_subset.ko", "cdc_subset" },
++	{ 24, "cdsp-loader.ko", "cdsp_loader" },
++	{ 25, "cfg80211.ko", "cfg80211" },
++	{ 26, "charging_dock.ko", "charging_dock" },
++	{ 27, "clk-dummy.ko", "clk_dummy" },
++	{ 28, "clk-qcom.ko", "clk_qcom" },
++	{ 29, "clk-rpmh.ko", "clk_rpmh" },
++	{ 30, "cnss2.ko", "cnss2" },
++	{ 31, "cnss_nl.ko", "cnss_nl" },
++	{ 32, "cnss_plat_ipc_qmi_svc.ko", "cnss_plat_ipc_qmi_svc" },
++	{ 33, "cnss_prealloc.ko", "cnss_prealloc" },
++	{ 34, "cnss_utils.ko", "cnss_utils" },
++	{ 35, "crypto-qti-common.ko", "crypto_qti_common" },
++	{ 36, "crypto-qti-hwkm.ko", "crypto_qti_hwkm" },
++	{ 37, "dcc_v2.ko", "dcc_v2" },
++	{ 38, "dcvs_fp.ko", "dcvs_fp" },
++	{ 39, "ddr_cdev.ko", "ddr_cdev" },
++	{ 40, "debugcc-anorak.ko", "debugcc_anorak" },
++	{ 41, "dispcc0-anorak.ko", "dispcc0_anorak" },
++	{ 42, "dispcc1-anorak.ko", "dispcc1_anorak" },
++	{ 43, "dwc3-msm.ko", "dwc3_msm" },
++	{ 44, "exfat.ko", "exfat" },
++	{ 45, "external_battery.ko", "external_battery" },
++	{ 46, "frpc-adsprpc.ko", "frpc_adsprpc" },
++	{ 47, "gcc-anorak.ko", "gcc_anorak" },
++	{ 48, "gdsc-regulator.ko", "gdsc_regulator" },
++	{ 49, "gh_msgq.ko", "gh_msgq" },
++	{ 50, "gh_rm_drv.ko", "gh_rm_drv" },
++	{ 51, "glink_pkt.ko", "glink_pkt" },
++	{ 52, "glink_probe.ko", "glink_probe" },
++	{ 53, "gpi.ko", "gpi" },
++	{ 54, "gpr_dlkm.ko", "gpr_dlkm" },
++	{ 55, "gpucc-anorak.ko", "gpucc_anorak" },
++	{ 56, "hdcp.ko", "hdcp" },
++	{ 57, "hdmi_dlkm.ko", "hdmi_dlkm" },
++	{ 58, "hid-magicmouse.ko", "hid_magicmouse" },
++	{ 59, "hwkm.ko", "hwkm" },
++	{ 60, "i2c-msm-geni.ko", "i2c_msm_geni" },
++	{ 61, "icc-bcm-voter.ko", "icc_bcm_voter" },
++	{ 62, "icc-rpmh.ko", "icc_rpmh" },
++	{ 63, "industrialio-triggered-buffer.ko", "industrialio_triggered_buffer" },
++	{ 64, "iommu-logger.ko", "iommu_logger" },
++	{ 65, "ipclite.ko", "ipclite" },
++	{ 66, "kfifo_buf.ko", "kfifo_buf" },
++	{ 67, "kryo_arm64_edac.ko", "kryo_arm64_edac" },
++	{ 68, "led-class-flash.ko", "led_class_flash" },
++	{ 69, "leds-gpio.ko", "leds_gpio" },
++	{ 70, "leds-qti-flash.ko", "leds_qti_flash" },
++	{ 71, "leds-qti-tri-led.ko", "leds_qti_tri_led" },
++	{ 72, "ledtrig-default-on.ko", "ledtrig_default_on" },
++	{ 73, "llcc-qcom.ko", "llcc_qcom" },
++	{ 74, "llcc_perfmon.ko", "llcc_perfmon" },
++	{ 75, "log_gpu_error.ko", "log_gpu_error" },
++	{ 76, "lpass_cdc_dlkm.ko", "lpass_cdc_dlkm" },
++	{ 77, "lpass_cdc_rx_macro_dlkm.ko", "lpass_cdc_rx_macro_dlkm" },
++	{ 78, "lpass_cdc_tx_macro_dlkm.ko", "lpass_cdc_tx_macro_dlkm" },
++	{ 79, "lpass_cdc_va_macro_dlkm.ko", "lpass_cdc_va_macro_dlkm" },
++	{ 80, "lpass_cdc_wsa2_macro_dlkm.ko", "lpass_cdc_wsa2_macro_dlkm" },
++	{ 81, "lpass_cdc_wsa_macro_dlkm.ko", "lpass_cdc_wsa_macro_dlkm" },
++	{ 82, "mac80211.ko", "mac80211" },
++	{ 83, "machine_dlkm.ko", "machine_dlkm" },
++	{ 84, "mbhc_dlkm.ko", "mbhc_dlkm" },
++	{ 85, "mdt_loader.ko", "mdt_loader" },
++	{ 86, "mem-hooks.ko", "mem_hooks" },
++	{ 87, "mem_buf.ko", "mem_buf" },
++	{ 88, "mem_buf_dev.ko", "mem_buf_dev" },
++	{ 89, "memlat.ko", "memlat" },
++	{ 90, "memory_dump_v2.ko", "memory_dump_v2" },
++	{ 91, "meta_swd.ko", "meta_swd" },
++	{ 92, "mhi.ko", "mhi" },
++	{ 93, "mhi_dev_dtr.ko", "mhi_dev_dtr" },
++	{ 94, "mhi_dev_netdev.ko", "mhi_dev_netdev" },
++	{ 95, "mhi_dev_uci.ko", "mhi_dev_uci" },
++	{ 96, "mii.ko", "mii" },
++	{ 97, "miscfifo.ko", "miscfifo" },
++	{ 98, "mp3314.ko", "mp3314" },
++	{ 99, "msm-eva.ko", "msm_eva" },
++	{ 100, "msm-mmrm.ko", "msm_mmrm" },
++	{ 101, "msm_dma_iommu_mapping.ko", "msm_dma_iommu_mapping" },
++	{ 102, "msm_drm.ko", "msm_drm" },
++	{ 103, "msm_ext_display.ko", "msm_ext_display" },
++	{ 104, "msm_kgsl.ko", "msm_kgsl" },
++	{ 105, "msm_qmp.ko", "msm_qmp" },
++	{ 106, "msm_rng.ko", "msm_rng" },
++	{ 107, "msm_show_resume_irq.ko", "msm_show_resume_irq" },
++	{ 108, "msm_video.ko", "msm_video" },
++	{ 109, "nvmem_qcom-spmi-sdam.ko", "nvmem_qcom_spmi_sdam" },
++	{ 110, "nvmem_qfprom.ko", "nvmem_qfprom" },
++	{ 111, "panel_event_notifier.ko", "panel_event_notifier" },
++	{ 112, "pci-msm-drv.ko", "pci_msm_drv" },
++	{ 113, "pdfu_initiator.ko", "pdfu_initiator" },
++	{ 114, "pdr_interface.ko", "pdr_interface" },
++	{ 115, "phy-msm-snps-hs.ko", "phy_msm_snps_hs" },
++	{ 116, "phy-msm-ssusb-qmp.ko", "phy_msm_ssusb_qmp" },
++	{ 117, "phy-qcom-ufs-qmp-14nm.ko", "phy_qcom_ufs_qmp_14nm" },
++	{ 118, "phy-qcom-ufs-qmp-v3.ko", "phy_qcom_ufs_qmp_v3" },
++	{ 119, "phy-qcom-ufs-qmp-v4-anarok.ko", "phy_qcom_ufs_qmp_v4_anarok" },
++	{ 120, "phy-qcom-ufs.ko", "phy_qcom_ufs" },
++	{ 121, "pinctrl-anorak.ko", "pinctrl_anorak" },
++	{ 122, "pinctrl-msm.ko", "pinctrl_msm" },
++	{ 123, "pinctrl-spmi-gpio.ko", "pinctrl_spmi_gpio" },
++	{ 124, "pinctrl-spmi-mpp.ko", "pinctrl_spmi_mpp" },
++	{ 125, "pinctrl_lpi_dlkm.ko", "pinctrl_lpi_dlkm" },
++	{ 126, "pm8941-pwrkey.ko", "pm8941_pwrkey" },
++	{ 127, "pmic-pon-log.ko", "pmic_pon_log" },
++	{ 128, "pmic_glink.ko", "pmic_glink" },
++	{ 129, "pmu_scmi.ko", "pmu_scmi" },
++	{ 130, "pmu_vendor.ko", "pmu_vendor" },
++	{ 131, "powerstate_mgr.ko", "powerstate_mgr" },
++	{ 132, "proxy-consumer.ko", "proxy_consumer" },
++	{ 133, "pwm-qti-lpg.ko", "pwm_qti_lpg" },
++	{ 134, "pwm-tach-fan.ko", "pwm_tach_fan" },
++	{ 135, "q6_dlkm.ko", "q6_dlkm" },
++	{ 136, "q6_notifier_dlkm.ko", "q6_notifier_dlkm" },
++	{ 137, "q6_pdr_dlkm.ko", "q6_pdr_dlkm" },
++	{ 138, "qce50.ko", "qce50" },
++	{ 139, "qcedev-mod.ko", "qcedev_mod" },
++	{ 140, "qcom-cpufreq-hw.ko", "qcom_cpufreq_hw" },
++	{ 141, "qcom-dcvs.ko", "qcom_dcvs" },
++	{ 142, "qcom-dload-mode.ko", "qcom_dload_mode" },
++	{ 143, "qcom-pdc.ko", "qcom_pdc" },
++	{ 144, "qcom-pmu-lib.ko", "qcom_pmu_lib" },
++	{ 145, "qcom-pon.ko", "qcom_pon" },
++	{ 146, "qcom-reboot-reason.ko", "qcom_reboot_reason" },
++	{ 147, "qcom-scm.ko", "qcom_scm" },
++	{ 148, "qcom-spmi-adc5-gen3.ko", "qcom_spmi_adc5_gen3" },
++	{ 149, "qcom-spmi-pmic.ko", "qcom_spmi_pmic" },
++	{ 150, "qcom-spmi-temp-alarm.ko", "qcom_spmi_temp_alarm" },
++	{ 151, "qcom-vadc-common.ko", "qcom_vadc_common" },
++	{ 152, "qcom_aoss.ko", "qcom_aoss" },
++	{ 153, "qcom_cpu_vendor_hooks.ko", "qcom_cpu_vendor_hooks" },
++	{ 154, "qcom_dma_heaps.ko", "qcom_dma_heaps" },
++	{ 155, "qcom_edac.ko", "qcom_edac" },
++	{ 156, "qcom_glink.ko", "qcom_glink" },
++	{ 157, "qcom_glink_smem.ko", "qcom_glink_smem" },
++	{ 158, "qcom_glink_spss.ko", "qcom_glink_spss" },
++	{ 159, "qcom_hwspinlock.ko", "qcom_hwspinlock" },
++	{ 160, "qcom_iommu_util.ko", "qcom_iommu_util" },
++	{ 161, "qcom_ipcc.ko", "qcom_ipcc" },
++	{ 162, "qcom_llcc_pmu.ko", "qcom_llcc_pmu" },
++	{ 163, "qcom_logbuf_vendor_hooks.ko", "qcom_logbuf_vendor_hooks" },
++	{ 164, "qcom_lpm.ko", "qcom_lpm" },
++	{ 165, "qcom_pil_info.ko", "qcom_pil_info" },
++	{ 166, "qcom_q6v5.ko", "qcom_q6v5" },
++	{ 167, "qcom_q6v5_pas.ko", "qcom_q6v5_pas" },
++	{ 168, "qcom_ramdump.ko", "qcom_ramdump" },
++	{ 169, "qcom_rimps.ko", "qcom_rimps" },
++	{ 170, "qcom_smd.ko", "qcom_smd" },
++	{ 171, "qcom_spss.ko", "qcom_spss" },
++	{ 172, "qcom_sync_file.ko", "qcom_sync_file" },
++	{ 173, "qcom_sysmon.ko", "qcom_sysmon" },
++	{ 174, "qcom_tsens.ko", "qcom_tsens" },
++	{ 175, "qcom_wdt_core.ko", "qcom_wdt_core" },
++	{ 176, "qfprom-sys.ko", "qfprom_sys" },
++	{ 177, "qmi_helpers.ko", "qmi_helpers" },
++	{ 178, "qnoc-anorak.ko", "qnoc_anorak" },
++	{ 179, "qnoc-qos.ko", "qnoc_qos" },
++	{ 180, "qrtr-mhi.ko", "qrtr_mhi" },
++	{ 181, "qrtr-smd.ko", "qrtr_smd" },
++	{ 182, "qrtr.ko", "qrtr" },
++	{ 183, "qsee_ipc_irq_bridge.ko", "qsee_ipc_irq_bridge" },
++	{ 184, "qseecom-mod.ko", "qseecom_mod" },
++	{ 185, "qti-fixed-regulator.ko", "qti_fixed_regulator" },
++	{ 186, "qti-ocp-notifier.ko", "qti_ocp_notifier" },
++	{ 187, "qti_battery_charger_main.ko", "qti_battery_charger_main" },
++	{ 188, "qti_cpufreq_cdev.ko", "qti_cpufreq_cdev" },
++	{ 189, "qti_devfreq_cdev.ko", "qti_devfreq_cdev" },
++	{ 190, "qti_qmi_cdev.ko", "qti_qmi_cdev" },
++	{ 191, "qti_qmi_sensor_v2.ko", "qti_qmi_sensor_v2" },
++	{ 192, "qti_userspace_cdev.ko", "qti_userspace_cdev" },
++	{ 193, "r8152.ko", "r8152" },
++	{ 194, "reboot-mode.ko", "reboot_mode" },
++	{ 195, "regmap-spmi.ko", "regmap_spmi" },
++	{ 196, "rndis_host.ko", "rndis_host" },
++	{ 197, "rpmh-regulator.ko", "rpmh_regulator" },
++	{ 198, "rproc_qcom_common.ko", "rproc_qcom_common" },
++	{ 199, "rq_stats.ko", "rq_stats" },
++	{ 200, "rtc-pm8xxx.ko", "rtc_pm8xxx" },
++	{ 201, "rtl8150.ko", "rtl8150" },
++	{ 202, "sched-walt.ko", "sched_walt" },
++	{ 203, "secure_buffer.ko", "secure_buffer" },
++	{ 204, "sensorlock.ko", "sensorlock" },
++	{ 205, "slim-qcom-ngd-ctrl.ko", "slim_qcom_ngd_ctrl" },
++	{ 206, "slimbus.ko", "slimbus" },
++	{ 207, "smcinvoke_mod.ko", "smcinvoke_mod" },
++	{ 208, "smp2p.ko", "smp2p" },
++	{ 209, "smp2p_sleepstate.ko", "smp2p_sleepstate" },
++	{ 210, "snd-soc-max98388.ko", "snd_soc_max98388" },
++	{ 211, "snd-usb-audio-qmi.ko", "snd_usb_audio_qmi" },
++	{ 212, "snd_event_dlkm.ko", "snd_event_dlkm" },
++	{ 213, "soc_sleep_stats.ko", "soc_sleep_stats" },
++	{ 214, "socinfo.ko", "socinfo" },
++	{ 215, "spcom.ko", "spcom" },
++	{ 216, "spf_core_dlkm.ko", "spf_core_dlkm" },
++	{ 217, "spi-msm-geni.ko", "spi_msm_geni" },
++	{ 218, "spmi-pmic-arb.ko", "spmi_pmic_arb" },
++	{ 219, "sps_drv.ko", "sps_drv" },
++	{ 220, "spss_utils.ko", "spss_utils" },
++	{ 221, "stub-regulator.ko", "stub_regulator" },
++	{ 222, "stub_dlkm.ko", "stub_dlkm" },
++	{ 223, "subsystem_sleep_stats.ko", "subsystem_sleep_stats" },
++	{ 224, "swr_ctrl_dlkm.ko", "swr_ctrl_dlkm" },
++	{ 225, "swr_dlkm.ko", "swr_dlkm" },
++	{ 226, "swr_dmic_dlkm.ko", "swr_dmic_dlkm" },
++	{ 227, "swr_haptics_dlkm.ko", "swr_haptics_dlkm" },
++	{ 228, "syncboss_direct_channel.ko", "syncboss_direct_channel" },
++	{ 229, "syncboss_miscfifo.ko", "syncboss_miscfifo" },
++	{ 230, "syncboss_powerstate.ko", "syncboss_powerstate" },
++	{ 231, "syncboss_spi.ko", "syncboss_spi" },
++	{ 232, "syncboss_timesync.ko", "syncboss_timesync" },
++	{ 233, "synx-driver-v2.ko", "synx_driver_v2" },
++	{ 234, "tmecom-intf.ko", "tmecom_intf" },
++	{ 235, "tps65132-regulator.ko", "tps65132_regulator" },
++	{ 236, "ucsi_glink.ko", "ucsi_glink" },
++	{ 237, "ufs_qcom.ko", "ufs_qcom" },
++	{ 238, "ufshcd-crypto-qti.ko", "ufshcd_crypto_qti" },
++	{ 239, "usb_f_ccid.ko", "usb_f_ccid" },
++	{ 240, "usb_f_cdev.ko", "usb_f_cdev" },
++	{ 241, "usb_f_diag.ko", "usb_f_diag" },
++	{ 242, "usb_f_gsi.ko", "usb_f_gsi" },
++	{ 243, "usb_f_qdss.ko", "usb_f_qdss" },
++	{ 244, "usbnet.ko", "usbnet" },
++	{ 245, "usbvdm-glink.ko", "usbvdm_glink" },
++	{ 246, "usbvdm.ko", "usbvdm" },
++	{ 247, "userspace-consumer.ko", "userspace_consumer" },
++	{ 248, "vd6281_adapter.ko", "vd6281_adapter" },
++	{ 249, "videocc-anorak.ko", "videocc_anorak" },
++	{ 250, "virtual_sensor.ko", "virtual_sensor" },
++	{ 251, "wcd937x_dlkm.ko", "wcd937x_dlkm" },
++	{ 252, "wcd937x_slave_dlkm.ko", "wcd937x_slave_dlkm" },
++	{ 253, "wcd938x_dlkm.ko", "wcd938x_dlkm" },
++	{ 254, "wcd938x_slave_dlkm.ko", "wcd938x_slave_dlkm" },
++	{ 255, "wcd9xxx_dlkm.ko", "wcd9xxx_dlkm" },
++	{ 256, "wcd_core_dlkm.ko", "wcd_core_dlkm" },
++	{ 257, "wlan.ko", "wlan" },
++	{ 258, "wlan_firmware_service.ko", "wlan_firmware_service" },
++	{ 259, "wsa883x_dlkm.ko", "wsa883x_dlkm" },
++	{ 260, "z3fold.ko", "z3fold" },
++	{ 261, "zram.ko", "zram" },
++	{ 262, "zsmalloc.ko", "zsmalloc" },
++};
++#endif
++/* END GENERATED R71 DICTIONARY */
++#endif
+diff --git a/include/linux/r73_storage_checkpoint.h b/include/linux/r73_storage_checkpoint.h
+new file mode 100644
+index 0000000..8d3553b
+--- /dev/null
++++ b/include/linux/r73_storage_checkpoint.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_R73_STORAGE_CHECKPOINT_H
++#define _LINUX_R73_STORAGE_CHECKPOINT_H
++
++#define R73_STORAGE_HOST      0x40
++#define R73_STORAGE_PARTITION 0x80
++
++void r73_storage_observed(unsigned int bit);
++
++#endif
+diff --git a/include/linux/r73_storage_sites.h b/include/linux/r73_storage_sites.h
+new file mode 100644
+index 0000000..bd34d5d
+--- /dev/null
++++ b/include/linux/r73_storage_sites.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_R73_STORAGE_SITES_H
++#define _LINUX_R73_STORAGE_SITES_H
++
++#include <linux/device.h>
++#include <linux/genhd.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/r73_storage_checkpoint.h>
++#include <linux/string.h>
++#include <scsi/scsi_device.h>
++#include <scsi/scsi_host.h>
++
++/* R72 has a static FDT. The unflattener stores individual unit names. */
++static inline bool r73_storage_controller(const struct device *dev)
++{
++	const struct device_node *np, *soc;
++
++	if (!dev || dev->bus != &platform_bus_type ||
++	    strcmp(dev_name(dev), "1d84000.ufshc"))
++		return false;
++	np = dev->of_node;
++	if (!np || !np->full_name || strcmp(np->full_name, "ufshc@1d84000"))
++		return false;
++	soc = np->parent;
++	return soc && soc->full_name && !strcmp(soc->full_name, "soc") &&
++	       of_root && soc->parent == of_root;
++}
++
++/* driver_bound() holds the bound device's lock while inspecting ->driver. */
++static inline void r73_storage_driver_bound(struct device *dev)
++{
++	if (r73_storage_controller(dev) && dev->driver &&
++	    !strcmp(dev->driver->name, "ufshcd-qcom"))
++		r73_storage_observed(R73_STORAGE_HOST);
++}
++
++/* add_partition() has published part in this disk's table. sd_probe() uses
++ * the SCSI LUN as the gendisk's parent. Its host is pinned for the LUN's
++ * lifetime, and scsi_add_host() registered that host under the controller.
++ */
++static inline void r73_storage_partition(const struct device *disk,
++					 const struct hd_struct *part)
++{
++	const struct device *lun;
++	const struct Scsi_Host *host;
++
++	if (!part || !part->info ||
++	    memcmp(part->info->volname, "metadata", sizeof("metadata")))
++		return;
++	lun = disk ? disk->parent : NULL;
++	if (!lun || !scsi_is_sdev_device(lun))
++		return;
++	host = to_scsi_device(lun)->host;
++	if (host && r73_storage_controller(host->shost_gendev.parent))
++		r73_storage_observed(R73_STORAGE_PARTITION);
++}
++
++#endif
+diff --git a/kernel/Makefile b/kernel/Makefile
+index 9ac01fa..7396730 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -12,6 +12,8 @@ obj-y     = fork.o exec_domain.o panic.o \
+ 	    notifier.o ksysfs.o cred.o reboot.o \
+ 	    async.o range.o smpboot.o ucount.o regset.o
+ 
++obj-y += r71-checkpoint.o
++
+ obj-$(CONFIG_USERMODE_DRIVER) += usermode_driver.o
+ obj-$(CONFIG_MODULES) += kmod.o
+ obj-$(CONFIG_MULTIUSER) += groups.o
+diff --git a/kernel/module.c b/kernel/module.c
+index 86e1b8d..37e0e03 100644
+--- a/kernel/module.c
++++ b/kernel/module.c
+@@ -19,6 +19,7 @@
+ #include <linux/sysfs.h>
+ #include <linux/kernel.h>
+ #include <linux/kernel_read_file.h>
++#include <linux/r71_checkpoint.h>
+ #include <linux/slab.h>
+ #include <linux/vmalloc.h>
+ #include <linux/elf.h>
+@@ -1312,6 +1313,15 @@ static int check_version(const struct load_info *info,
+ 	unsigned int i, num_versions;
+ 	struct modversion_info *versions;
+ 
++	/* QUEST3S_KEXEC_BYPASS_CRC: accept stock/vendor modules whose symbol
++	 * CRCs were generated by a different build. */
++	(void)sechdrs;
++	(void)versindex;
++	(void)i;
++	(void)num_versions;
++	(void)versions;
++	return 1;
++
+ 	/* Exporting module didn't supply crcs?  OK, we're already tainted. */
+ 	if (!crc)
+ 		return 1;
+@@ -1373,11 +1383,12 @@ static inline int check_modstruct_version(const struct load_info *info,
+ static inline int same_magic(const char *amagic, const char *bmagic,
+ 			     bool has_crcs)
+ {
+-	if (has_crcs) {
+-		amagic += strcspn(amagic, " ");
+-		bmagic += strcspn(bmagic, " ");
+-	}
+-	return strcmp(amagic, bmagic) == 0;
++	/* QUEST3S_KEXEC_BYPASS_VERMAGIC: the target kernel intentionally has a
++	 * different localversion from the stock 5.10.240 modules. */
++	(void)amagic;
++	(void)bmagic;
++	(void)has_crcs;
++	return 1;
+ }
+ #else
+ static inline int check_version(const struct load_info *info,
+@@ -1397,7 +1408,10 @@ static inline int check_modstruct_version(const struct load_info *info,
+ static inline int same_magic(const char *amagic, const char *bmagic,
+ 			     bool has_crcs)
+ {
+-	return strcmp(amagic, bmagic) == 0;
++	(void)amagic;
++	(void)bmagic;
++	(void)has_crcs;
++	return 1;
+ }
+ #endif /* CONFIG_MODVERSIONS */
+ 
+@@ -3993,7 +4007,7 @@ static void cfi_init(struct module *mod);
+ /* Allocate and load the module: note that size of section 0 is always
+    zero, and we rely on this for optional sections. */
+ static int load_module(struct load_info *info, const char __user *uargs,
+-		       int flags)
++		       int flags, struct r71_checkpoint_call *checkpoint)
+ {
+ 	struct module *mod;
+ 	long err = 0;
+@@ -4032,6 +4046,8 @@ static int load_module(struct load_info *info, const char __user *uargs,
+ 	err = setup_load_info(info, flags);
+ 	if (err)
+ 		goto free_copy;
++	/* Resolve while info->name lives; no borrowed name survives load_module. */
++	r71_checkpoint_name(checkpoint, info->name);
+ 
+ 	/*
+ 	 * Now that we know we have the correct module name, check
+@@ -4235,33 +4251,49 @@ SYSCALL_DEFINE3(init_module, void __user *, umod,
+ 	if (err)
+ 		return err;
+ 
+-	return load_module(&info, uargs, 0);
++	return load_module(&info, uargs, 0, NULL);
+ }
+ 
+ SYSCALL_DEFINE3(finit_module, int, fd, const char __user *, uargs, int, flags)
+ {
+ 	struct load_info info = { };
++	struct r71_checkpoint_call checkpoint;
++	struct fd f;
+ 	void *hdr = NULL;
+ 	int err;
+ 
++	r71_checkpoint_enter(&checkpoint);
+ 	err = may_init_module();
+ 	if (err)
+-		return err;
++		goto out_checkpoint;
+ 
+ 	pr_debug("finit_module: fd=%d, uargs=%p, flags=%i\n", fd, uargs, flags);
+ 
+ 	if (flags & ~(MODULE_INIT_IGNORE_MODVERSIONS
+-		      |MODULE_INIT_IGNORE_VERMAGIC))
+-		return -EINVAL;
++		      |MODULE_INIT_IGNORE_VERMAGIC)) {
++		err = -EINVAL;
++		goto out_checkpoint;
++	}
+ 
+-	err = kernel_read_file_from_fd(fd, 0, &hdr, INT_MAX, NULL,
++	/* Preserve kernel_read_file_from_fd's ordering and SAME held file. */
++	f = fdget(fd);
++	err = -EBADF;
++	if (f.file && (f.file->f_mode & FMODE_READ)) {
++		r71_checkpoint_file(&checkpoint, f.file);
++		err = kernel_read_file(f.file, 0, &hdr, INT_MAX, NULL,
+ 				       READING_MODULE);
++	}
++	fdput(f);
+ 	if (err < 0)
+-		return err;
++		goto out_checkpoint;
+ 	info.hdr = hdr;
+ 	info.len = err;
+ 
+-	return load_module(&info, uargs, flags);
++	/* No recorder lock is held across loading, module init, or driver probe. */
++	err = load_module(&info, uargs, flags, &checkpoint);
++out_checkpoint:
++	r71_checkpoint_return(&checkpoint, err);
++	return err;
+ }
+ 
+ static inline int within(unsigned long addr, void *start, unsigned long size)
+diff --git a/kernel/r71-checkpoint.c b/kernel/r71-checkpoint.c
+new file mode 100644
+index 0000000..9248630
+--- /dev/null
++++ b/kernel/r71-checkpoint.c
+@@ -0,0 +1,566 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* R71 diagnostic checkpoint. One retained slot; no policy/control decisions. */
++#ifdef R71_CHECKPOINT_HOST_TEST
++#include "r71-checkpoint-test-shim.h"
++#else
++#include <linux/atomic.h>
++#include <linux/capability.h>
++#include <linux/cred.h>
++#include <linux/dcache.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/ktime.h>
++#include <linux/limits.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/nvmem-consumer.h>
++#include <linux/of.h>
++#include <linux/proc_fs.h>
++#include <linux/sched.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++#include <asm/unaligned.h>
++#endif
++#define R71_CHECKPOINT_DEFINE_DICTIONARY
++#include <linux/r71_checkpoint.h>
++#include <linux/r73_storage_checkpoint.h>
++
++#define R73_STORAGE_RECORD_VERSION 2
++#define R73_STORAGE_MASK (R73_STORAGE_HOST | R73_STORAGE_PARTITION)
++
++#define R71_SDAM_NODE "/soc/qcom,spmi@c42d000/qcom,pmk8550@0/sdam@7100"
++
++static DEFINE_MUTEX(r71_lock);
++/* No I/O here: linearize activation against exec/detach and its deadline. */
++static DEFINE_SPINLOCK(r71_state_lock);
++/* Set before taking r71_lock: a stalled arm must see exec/detach in progress. */
++static atomic_t r71_exec_seen = ATOMIC_INIT(0);
++static atomic_t r71_detaching = ATOMIC_INIT(0);
++/* Boot-wide positives survive the arm-time reset of the R71 diagnostic flags. */
++static atomic_t r73_storage_seen = ATOMIC_INIT(0);
++static struct {
++	struct nvmem_device *available;
++	struct nvmem_device *pinned;
++	struct device *provider;
++	u32 run;
++	u32 next_cookie;
++	unsigned int inflight;
++	int error;
++	u8 sticky;
++	/* Last intended armed tuple, including the bits attempted even on I/O failure. */
++	u8 armed_frame[R71_RECORD_LENGTH];
++	bool attempted;
++	bool armed;
++	bool latched;
++	bool exhausted;
++} r71;
++
++/* CRC-16/CCITT-FALSE: poly 0x1021, init 0xffff, no reflection/xorout. */
++static u16 r71_crc(const u8 *bytes, size_t len)
++{
++	u16 crc = 0xffff;
++	unsigned int bit;
++
++	while (len--) {
++		crc ^= (u16)*bytes++ << 8;
++		for (bit = 0; bit < 8; bit++)
++			crc = (crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0);
++	}
++	return crc;
++}
++
++static void r71_encode(u8 frame[R71_RECORD_LENGTH], u16 cookie, u16 module,
++		       int result, u8 event, u8 identity)
++{
++	u8 flags = r71.sticky | identity;
++
++	if (result <= R71_RESULT_UNREPRESENTABLE || result > 32767) {
++		if (!(result == R71_RESULT_PENDING &&
++		      (event == R71_EVENT_FINIT_ENTER || event == R71_EVENT_EXHAUSTED))) {
++			result = R71_RESULT_UNREPRESENTABLE;
++			r71.sticky |= R71_FLAG_GAP;
++			flags |= R71_FLAG_UNREPRESENTABLE | R71_FLAG_GAP;
++		}
++	}
++	frame[0] = R71_RECORD_MAGIC;
++	frame[1] = R71_RECORD_VERSION;
++	put_unaligned_le32(r71.run, frame + 2);
++	put_unaligned_le16(cookie, frame + 6);
++	put_unaligned_le16(module, frame + 8);
++	put_unaligned_le16((u16)result, frame + 10);
++	frame[12] = event;
++	frame[13] = flags;
++	put_unaligned_le16(r71_crc(frame, 14), frame + 14);
++}
++
++static void r71_mark(atomic_t *marker, int value)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&r71_state_lock, flags);
++	atomic_set(marker, value);
++	spin_unlock_irqrestore(&r71_state_lock, flags);
++}
++
++static bool r71_expired(u64 expires)
++{
++	return expires && ktime_get_ns() >= expires;
++}
++
++/* Caller holds r71_lock; detach cannot release private state until we return. */
++static int r71_store(u8 frame[R71_RECORD_LENGTH], u64 expires)
++{
++	u8 readback[R71_RECORD_LENGTH];
++	int rc;
++
++	if (!r71.pinned || atomic_read(&r71_detaching))
++		return -ENODEV;
++	if (r71_expired(expires))
++		return -ETIMEDOUT;
++	rc = nvmem_device_write(r71.pinned, R71_SDAM_OFFSET,
++				R71_RECORD_LENGTH, frame);
++	if (rc != R71_RECORD_LENGTH)
++		return rc < 0 ? rc : -EIO;
++	if (r71_expired(expires))
++		return -ETIMEDOUT;
++	rc = nvmem_device_read(r71.pinned, R71_SDAM_OFFSET,
++			       R71_RECORD_LENGTH, readback);
++	if (rc != R71_RECORD_LENGTH)
++		return rc < 0 ? rc : -EIO;
++	if (memcmp(frame, readback, R71_RECORD_LENGTH))
++		return -EBADMSG;
++	if (r71_expired(expires))
++		return -ETIMEDOUT;
++	return 0;
++}
++
++/* r71_lock held. Both ordinary events and a new milestone use the same shadow. */
++static void r73_store_armed(u8 seen)
++{
++	u8 *frame = r71.armed_frame;
++	int rc;
++
++	if (seen) {
++		frame[1] = R73_STORAGE_RECORD_VERSION;
++		frame[12] |= seen;
++		/* A previous failed store is a coverage gap. ARM_ACTIVE requires flags=0. */
++		if ((frame[12] & ~R73_STORAGE_MASK) != R71_EVENT_ARM_ACTIVE)
++			frame[13] |= r71.sticky & R71_FLAG_GAP;
++		put_unaligned_le16(r71_crc(frame, 14), frame + 14);
++	}
++	rc = r71_store(frame, 0);
++	if (rc) {
++		r71.error = rc;
++		r71.sticky |= R71_FLAG_GAP;
++	}
++}
++
++static void r71_emit(u16 cookie, u16 module, int result, u8 event, u8 identity)
++{
++	if (!r71.armed || r71.latched)
++		return;
++	r71_encode(r71.armed_frame, cookie, module, result, event, identity);
++	r73_store_armed(atomic_read(&r73_storage_seen));
++}
++
++static void r73_storage_refresh(struct work_struct *work)
++{
++	u8 seen;
++
++	mutex_lock(&r71_lock);
++	if (!r71.armed || !r71.pinned || r71.latched || atomic_read(&r71_detaching))
++		goto out;
++	/* Activating and publishing the first armed_frame hold this same mutex. */
++	seen = atomic_read(&r73_storage_seen);
++	if (seen & ~r71.armed_frame[12] & R73_STORAGE_MASK)
++		r73_store_armed(seen);
++out:
++	mutex_unlock(&r71_lock);
++}
++static DECLARE_WORK(r73_storage_work, r73_storage_refresh);
++
++/* The two built-in producers may hold bus or block locks. No recorder I/O here. */
++void r73_storage_observed(unsigned int bit)
++{
++	if (bit != R73_STORAGE_HOST && bit != R73_STORAGE_PARTITION)
++		return;
++	if (!(atomic_fetch_or(bit, &r73_storage_seen) & bit))
++		schedule_work(&r73_storage_work);
++}
++
++/* r71_lock held. Window owned (d1 was confirmed) but recorder not armed.
++ * Exactly one best-effort store, ignoring the request expiry. Never activates. */
++static void r71_emit_unarmed(int result, u8 event, u8 extra)
++{
++	u8 frame[R71_RECORD_LENGTH];
++
++	if (r71.armed || !r71.pinned)
++		return;
++	r71_encode(frame, 0, R71_MODULE_NONE, result, event, extra);
++	(void)r71_store(frame, 0);	/* r71.error keeps the arm errno */
++}
++
++static u16 r71_lookup(const char *name, bool internal)
++{
++	size_t i;
++
++	for (i = 0; i < ARRAY_SIZE(r71_dictionary); i++)
++		if (!strcmp(name, internal ? r71_dictionary[i].internal :
++			    r71_dictionary[i].file))
++			return r71_dictionary[i].id;
++	return R71_MODULE_UNKNOWN;
++}
++
++void r71_checkpoint_exec(const char *filename)
++{
++	if (task_pid_nr(current) != 1 || strcmp(filename, "/init"))
++		return;
++	r71_mark(&r71_exec_seen, 1);
++	mutex_lock(&r71_lock);
++	if (r71.armed) {
++		r71.sticky |= R71_FLAG_EXEC_OK;
++		r71_emit(0, R71_MODULE_NONE, 0, R71_EVENT_EXEC_OK, 0);
++	} else if (r71.pinned) {	/* only reachable after an owned arm failure */
++		r71_emit_unarmed(r71.error, R71_EVENT_EXEC_UNARMED, R71_FLAG_EXEC_OK);
++		nvmem_device_put(r71.pinned);	/* one shot: no later writer */
++		r71.pinned = NULL;
++	}
++	mutex_unlock(&r71_lock);
++}
++
++void r71_checkpoint_enter(struct r71_checkpoint_call *call)
++{
++	memset(call, 0, sizeof(*call));
++	if (task_tgid_nr(current) != 1)
++		return;
++	mutex_lock(&r71_lock);
++	if (!r71.armed || r71.latched)
++		goto out;
++	if (r71.next_cookie > 65535) {
++		if (!r71.exhausted) {
++			r71.exhausted = true;
++			r71.sticky |= R71_FLAG_EXHAUSTED | R71_FLAG_GAP;
++			r71_emit(0, R71_MODULE_NONE, R71_RESULT_PENDING,
++				 R71_EVENT_EXHAUSTED, 0);
++		}
++		goto out;
++	}
++	call->tracked = true;
++	call->cookie = r71.next_cookie++;
++	call->module = R71_MODULE_UNKNOWN;
++	if (r71.inflight++)
++		r71.sticky |= R71_FLAG_OVERLAP;
++	r71_emit(call->cookie, call->module, R71_RESULT_PENDING,
++		 R71_EVENT_FINIT_ENTER, 0);
++out:
++	mutex_unlock(&r71_lock);
++}
++
++static void r71_identity(struct r71_checkpoint_call *call, const char *name,
++			 bool internal)
++{
++	u16 id;
++
++	if (!call || !call->tracked)
++		return;
++	id = r71_lookup(name, internal);
++	mutex_lock(&r71_lock);
++	/* Mismatched file/internal identities are explicit coverage gaps. */
++	if (id == R71_MODULE_UNKNOWN ||
++	    (internal && call->module != R71_MODULE_UNKNOWN && call->module != id))
++		r71.sticky |= R71_FLAG_GAP;
++	call->module = id;
++	call->identity = internal ? R71_FLAG_INTERNAL_ID : R71_FLAG_FILE_ID;
++	r71_emit(call->cookie, call->module, R71_RESULT_PENDING,
++		 R71_EVENT_FINIT_ENTER, call->identity);
++	mutex_unlock(&r71_lock);
++}
++
++void r71_checkpoint_file(struct r71_checkpoint_call *call, struct file *file)
++{
++	char name[NAME_MAX + 1];
++	struct dentry *dentry;
++	unsigned int len;
++
++	if (!call->tracked)
++		return;
++	dentry = file->f_path.dentry;
++	/* Snapshot from the SAME held file used for kernel_read_file(). */
++	spin_lock(&dentry->d_lock);
++	len = dentry->d_name.len;
++	if (len > NAME_MAX)
++		len = 0;
++	memcpy(name, dentry->d_name.name, len);
++	name[len] = 0;
++	spin_unlock(&dentry->d_lock);
++	/* No dentry lock held over persistence. No pointer escapes this call. */
++	r71_identity(call, name, false);
++}
++
++void r71_checkpoint_name(struct r71_checkpoint_call *call, const char *name)
++{
++	/* Called after setup_load_info, while the temporary ELF is still alive. */
++	r71_identity(call, name, true);
++}
++
++void r71_checkpoint_return(struct r71_checkpoint_call *call, int result)
++{
++	bool first_error;
++
++	if (!call->tracked)
++		return;
++	mutex_lock(&r71_lock);
++	if (r71.inflight)
++		r71.inflight--;
++	else
++		r71.sticky |= R71_FLAG_GAP;
++	first_error = (r71.sticky & R71_FLAG_EXEC_OK) && result < 0 &&
++		      result != -EEXIST && !r71.latched;
++	if (first_error)
++		r71.sticky |= R71_FLAG_FIRST_ERROR;
++	/* Persist first, then freeze the tuple, even if its I/O failed. */
++	r71_emit(call->cookie, call->module, result,
++		 first_error ? R71_EVENT_FIRST_ERROR : R71_EVENT_FINIT_RETURN,
++		 call->identity);
++	if (first_error)
++		r71.latched = true;
++	call->tracked = false;
++	mutex_unlock(&r71_lock);
++}
++
++static void r71_detach(void *data)
++{
++	struct nvmem_device *nvmem = data;
++
++	r71_mark(&r71_detaching, 1);
++	mutex_lock(&r71_lock);
++	if (r71.available == nvmem) {
++		r71.armed = false;
++		r71.sticky |= R71_FLAG_GAP;
++		r71.error = -ENODEV;
++		r71.available = NULL;
++		r71.provider = NULL;
++		if (r71.pinned) {
++			nvmem_device_put(r71.pinned);
++			r71.pinned = NULL;
++		}
++	}
++	mutex_unlock(&r71_lock);
++	/* devres releases NVMEM and driver-private memory only after this drain. */
++}
++
++/* full_name is the node basename on this tree; compare the whole "%pOF" path. */
++static bool r71_is_sdam_node(struct device_node *np)
++{
++	char path[sizeof(R71_SDAM_NODE) + 1];
++
++	return np && snprintf(path, sizeof(path), "%pOF", np) == sizeof(R71_SDAM_NODE) - 1 &&
++	       !strcmp(path, R71_SDAM_NODE);
++}
++
++void r71_checkpoint_provider(struct device *dev, struct nvmem_device *nvmem)
++{
++	u32 reg;
++	int rc;
++
++	if (!r71_is_sdam_node(dev->of_node) ||
++	    !of_device_is_compatible(dev->of_node, "qcom,spmi-sdam") ||
++	    of_property_read_u32(dev->of_node, "reg", &reg) || reg != 0x7100)
++		return;
++	/* Registered AFTER devm_nvmem_register, hence released BEFORE it. */
++	rc = devm_add_action_or_reset(dev, r71_detach, nvmem);
++	if (rc) {
++		dev_warn(dev, "R71 checkpoint unavailable: lifetime action %d\n", rc);
++		return;
++	}
++	mutex_lock(&r71_lock);
++	if (!r71.attempted && !r71.available) {
++		r71.available = nvmem;
++		r71.provider = dev;
++		r71_mark(&r71_detaching, 0);
++	}
++	mutex_unlock(&r71_lock);
++}
++EXPORT_SYMBOL_GPL(r71_checkpoint_provider);
++
++static int r71_match(struct device *dev, const void *data)
++{
++	return dev->parent == data && r71_is_sdam_node(dev->of_node);
++}
++
++/* r71_lock held. irqsave also prevents a deschedule between clock and publish. */
++static int r71_activate(u64 expires)
++{
++	unsigned long flags;
++	int rc = 0;
++
++	spin_lock_irqsave(&r71_state_lock, flags);
++	if (atomic_read(&r71_exec_seen) || atomic_read(&r71_detaching))
++		rc = -ESTALE;
++	else if (r71_expired(expires))
++		rc = -ETIMEDOUT;
++	else
++		r71.armed = true;
++	spin_unlock_irqrestore(&r71_state_lock, flags);
++	return rc;
++}
++
++static int r71_arm(const u8 request[R71_ARM_LENGTH])
++{
++	u8 old[R71_RECORD_LENGTH], frame[R71_RECORD_LENGTH];
++	const u8 *expected = request + 52;
++	u64 expires = get_unaligned_le64(request + 44);
++	u32 run = get_unaligned_le32(request + 8);
++	bool owned = false;
++	u64 now;
++	int rc;
++
++	BUILD_BUG_ON(R71_ARM_ERRNO_OWNED != EOWNERDEAD);
++	if (memcmp(request, "R71A", 4) || request[4] != R71_ARM_VERSION ||
++	    request[5] != 1 || get_unaligned_le16(request + 6) != R71_ARM_LENGTH ||
++	    !run || memcmp(request + 12, r71_checkpoint_dictionary_sha256, 32) ||
++	    get_unaligned_le32(request + 68))
++		return -EINVAL;
++	/* Validate d1 protocol/run, then require exact bytes from the provider. */
++	if (memcmp(expected, "Q3K3", 4) || get_unaligned_le32(expected + 4) != run ||
++	    expected[10] || expected[11] || expected[13] != (u8)-ENOENT ||
++	    expected[14] != 0xd1 || expected[15])
++		return -EINVAL;
++	mutex_lock(&r71_lock);
++	if (r71.attempted) {
++		rc = -EALREADY;
++		goto out;
++	}
++	r71.attempted = true;
++	/* Pre-arm provider churn is outside this run's coverage interval. */
++	r71.sticky = 0;
++	r71.error = 0;
++	r71.run = run;
++	r71.next_cookie = 1;
++	now = ktime_get_ns();
++	if (expires <= now || expires - now > R71_ARM_MAX_NS) {
++		rc = expires <= now ? -ETIMEDOUT : -EINVAL;
++		goto fail;
++	}
++	if (atomic_read(&r71_exec_seen)) {
++		rc = -ESTALE;
++		goto fail;
++	}
++	if (!r71.available || atomic_read(&r71_detaching)) {
++		rc = -ENODEV;
++		goto fail;
++	}
++	/* find takes provider module, device and kref; devres drain is also needed. */
++	r71.pinned = nvmem_device_find(r71.provider, r71_match);
++	if (IS_ERR(r71.pinned)) {
++		rc = PTR_ERR(r71.pinned);
++		r71.pinned = NULL;
++		goto fail;
++	}
++	if (r71.pinned != r71.available) {
++		rc = -ENODEV;
++		goto fail;
++	}
++	if (r71_expired(expires)) {
++		rc = -ETIMEDOUT;
++		goto fail;
++	}
++	rc = nvmem_device_read(r71.pinned, R71_SDAM_OFFSET, R71_RECORD_LENGTH, old);
++	if (rc != R71_RECORD_LENGTH) {
++		rc = rc < 0 ? rc : -EIO;
++		goto fail;
++	}
++	if (memcmp(old, expected, R71_RECORD_LENGTH)) {
++		rc = -EBADMSG;
++		goto fail;
++	}
++	/* Exact d1 on the pinned provider: the kernel owns the window from here. */
++	owned = true;
++	r71_encode(frame, 0, R71_MODULE_NONE, 0, R71_EVENT_ARM_ENTERED, 0);
++	rc = r71_store(frame, expires);
++	if (rc)
++		goto fail;
++	rc = r71_activate(expires);
++	if (rc)
++		goto fail;
++	r71.error = 0;
++	/* Already armed: a failed marker store keeps error/GAP, never the return. */
++	r71_emit(0, R71_MODULE_NONE, 0, R71_EVENT_ARM_ACTIVE, 0);
++	goto out;
++fail:
++	r71.armed = false;
++	r71.error = rc;
++	r71.sticky |= R71_FLAG_GAP;
++	if (owned) {
++		r71_emit_unarmed(rc, R71_EVENT_ARM_FAILED, 0);	/* flags = GAP */
++		/* r71.pinned is kept: lets the exec hook leave EXEC_UNARMED. */
++		rc = -R71_ARM_ERRNO_OWNED;	/* real errno: frame and error= */
++	} else {
++		if (r71.pinned) {
++			nvmem_device_put(r71.pinned);
++			r71.pinned = NULL;
++		}
++		if (rc == -R71_ARM_ERRNO_OWNED)
++			rc = -EIO;	/* never certify ownership by accident */
++	}
++out:
++	mutex_unlock(&r71_lock);
++	return rc;
++}
++
++static bool r71_root(void)
++{
++	return uid_eq(current_euid(), GLOBAL_ROOT_UID) &&
++	       ns_capable(&init_user_ns, CAP_SYS_ADMIN);
++}
++
++static ssize_t r71_write(struct file *file, const char __user *buf,
++			 size_t count, loff_t *pos)
++{
++	u8 request[R71_ARM_LENGTH];
++	int rc;
++
++	if (!r71_root())
++		return -EPERM;
++	if (count != sizeof(request))
++		return -EINVAL;
++	if (copy_from_user(request, buf, sizeof(request)))
++		return -EFAULT;
++	rc = r71_arm(request);
++	return rc ? rc : count;
++}
++
++static ssize_t r71_read(struct file *file, char __user *buf,
++			size_t count, loff_t *pos)
++{
++	char status[256];
++	int len;
++
++	if (!r71_root())
++		return -EPERM;
++	mutex_lock(&r71_lock);
++	len = scnprintf(status, sizeof(status),
++		"version=1 attempted=%u armed=%u error=%d run=%08x dictionary=%s exec_seen=%u flags=%02x\n",
++		r71.attempted, r71.armed, r71.error, r71.run,
++		R71_DICTIONARY_SHA256_HEX, atomic_read(&r71_exec_seen), r71.sticky);
++	mutex_unlock(&r71_lock);
++	return simple_read_from_buffer(buf, count, pos, status, len);
++}
++
++static const struct proc_ops r71_proc_ops = {
++	.proc_read = r71_read,
++	.proc_write = r71_write,
++	.proc_lseek = default_llseek,
++};
++
++static int __init r71_checkpoint_init(void)
++{
++	if (!proc_create("r71_checkpoint", 0600, NULL, &r71_proc_ops))
++		pr_warn("R71 checkpoint unavailable: proc_create failed\n");
++	return 0;
++}
++fs_initcall(r71_checkpoint_init);
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index 6511e25..b59c2dc 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -9,7 +9,7 @@
+ 
+ #include "walt.h"
+ #include "trace.h"
+-#include <../../../drivers/android/binder_internal.h>
++#include "../../../drivers/android/binder_internal.h"
+ #include "../../../drivers/android/binder_trace.h"
+ 
+ static void create_util_to_cost_pd(struct em_perf_domain *pd)

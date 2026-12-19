@@ -1,0 +1,899 @@
+From 618f26127d87c78eb56fefc8450efdcbd6085da3 Mon Sep 17 00:00:00 2001
+From: Quest3 Handoff Port <port@localhost>
+Date: Sat, 19 Dec 2026 17:05:25 +0800
+Subject: [PATCH 4/8] soc: qcom: rpmh: warm-handoff (bounded polling, stale TCS
+ cleanup, skip votes) (port from R73)
+
+---
+ drivers/soc/qcom/rpmh-internal.h |   5 +
+ drivers/soc/qcom/rpmh-rsc.c      | 486 ++++++++++++++++++++++++++++---
+ drivers/soc/qcom/rpmh.c          |  59 +++-
+ 3 files changed, 506 insertions(+), 44 deletions(-)
+
+diff --git a/drivers/soc/qcom/rpmh-internal.h b/drivers/soc/qcom/rpmh-internal.h
+index a025c4b..620cc13 100644
+--- a/drivers/soc/qcom/rpmh-internal.h
++++ b/drivers/soc/qcom/rpmh-internal.h
+@@ -146,6 +146,10 @@ struct rsc_drv {
+ 	int num_tcs;
+ 	int irq;
+ 	bool in_solver_mode;
++	/* Fixed at probe: polling owns completion only without an IRQ handler. */
++	bool handoff_polling;
++	/* A timed-out poll leaves hardware state unknown; do not reuse it. */
++	bool handoff_failed;
+ 	struct notifier_block rsc_pm;
+ 	atomic_t cpus_in_pm;
+ 	struct tcs_group tcs[TCS_TYPE_NR];
+@@ -165,6 +169,7 @@ int rpmh_rsc_write_ctrl_data(struct rsc_drv *drv,
+ 			     const struct tcs_request *msg);
+ void rpmh_rsc_invalidate(struct rsc_drv *drv);
+ void rpmh_rsc_debug(struct rsc_drv *drv, struct completion *compl);
++bool rpmh_rsc_handoff_mode(void);
+ int rpmh_rsc_mode_solver_set(struct rsc_drv *drv, bool enable);
+ 
+ void rpmh_tx_done(const struct tcs_request *msg);
+diff --git a/drivers/soc/qcom/rpmh-rsc.c b/drivers/soc/qcom/rpmh-rsc.c
+index df06fd5..bad8631 100644
+--- a/drivers/soc/qcom/rpmh-rsc.c
++++ b/drivers/soc/qcom/rpmh-rsc.c
+@@ -12,6 +12,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/list.h>
+ #include <linux/module.h>
+@@ -23,6 +24,8 @@
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/slab.h>
++#include <linux/sysfs.h>
++#include <linux/kobject.h>
+ #include <linux/spinlock.h>
+ #include <linux/syscore_ops.h>
+ #include <linux/wait.h>
+@@ -39,6 +42,7 @@
+ #include <linux/ipc_logging.h>
+ 
+ #define RSC_DRV_IPC_LOG_SIZE		2
++#define RPMH_HANDOFF_TIMEOUT_US		50000
+ 
+ #define RSC_DRV_TCS_OFFSET		672
+ #define RSC_DRV_CMD_OFFSET		20
+@@ -57,6 +61,30 @@
+ 
+ /* Offsets for common TCS Registers, one bit per TCS */
+ #define RSC_DRV_IRQ_ENABLE		0x00
++
++static bool rpmh_handoff_bypass __read_mostly = true;
++/* Diagnostics: how many handed-over votes actually executed. */
++static atomic_t rpmh_handoff_ok = ATOMIC_INIT(0);
++static atomic_t rpmh_handoff_cancel = ATOMIC_INIT(0);
++/* true: normal completion IRQs, false: bounded handoff polling. */
++static bool rpmh_handoff_live;
++
++module_param_named(handoff_bypass, rpmh_handoff_bypass, bool, 0644);
++MODULE_PARM_DESC(handoff_bypass,
++		 "Use bounded polling instead of RPMh completion IRQs after handoff");
++
++static int handoff_ncpt = 16;
++static int __init handoff_ncpt_setup(char *str)
++{
++	int v;
++
++	if (kstrtoint(str, 0, &v) == 0 && v > 0 && v < 32)
++		handoff_ncpt = v;
++	return 1;
++}
++__setup("rpmh_handoff_ncpt=", handoff_ncpt_setup);
++
++
+ #define RSC_DRV_IRQ_STATUS		0x04
+ #define RSC_DRV_IRQ_CLEAR		0x08	/* w/o; write 1 to clear */
+ 
+@@ -203,8 +231,8 @@ static void write_tcs_reg(const struct rsc_drv *drv, int reg, int tcs_id,
+ 	writel_relaxed(data, tcs_reg_addr(drv, reg, tcs_id));
+ }
+ 
+-static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
+-			       u32 data)
++static int write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
++			      u32 data)
+ {
+ 	int i;
+ 
+@@ -213,14 +241,119 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
+ 	/*
+ 	 * Wait until we read back the same value.  Use a counter rather than
+ 	 * ktime for timeout since this may be called after timekeeping stops.
++	 * This bounds retries only if the MMIO accesses themselves return.
+ 	 */
+ 	for (i = 0; i < USEC_PER_SEC; i++) {
+ 		if (readl(tcs_reg_addr(drv, reg, tcs_id)) == data)
+-			return;
++			return 0;
+ 		udelay(1);
+ 	}
+ 	pr_err("%s: error writing %#x to %d:%#x\n", drv->name,
+ 	       data, tcs_id, reg);
++	return -ETIMEDOUT;
++}
++
++
++static void write_tcs_reg_flush(const struct rsc_drv *drv, int reg, int tcs_id,
++				u32 data)
++{
++	writel(data, tcs_reg_addr(drv, reg, tcs_id));
++	/* Flush the posted write without waiting for the TCS to go idle. */
++	(void)readl(tcs_reg_addr(drv, reg, tcs_id));
++}
++
++/**
++ * rpmh_rsc_clear_stale_state() - drop TCS state left by a warm handoff
++ * @drv: The RSC controller.
++ *
++ * A kernel entered through the EL1 kexec handoff inherits the RSC exactly as
++ * the previous kernel left it.  In particular, an active TCS whose completion
++ * interrupt had not been handled yet can still have CMD_ENABLE,
++ * CMD_WAIT_FOR_CMPL and the AMC trigger bits set.  The new driver starts with
++ * an empty tcs_in_use bitmap, so without this cleanup it can select that TCS
++ * and wait for a completion that was already consumed by the old kernel.
++ *
++ * Stop any armed TCS, clear its command state and drop pending IRQ status
++ * before the first request is submitted.  A cold boot reads all zeroes here,
++ * so this is a no-op apart from the IRQ disable that probe re-enables below.
++ */
++static void rpmh_rsc_clear_stale_state(struct rsc_drv *drv)
++{
++	u32 ctrl, cmd_enable, cmd_wait, irq_status;
++	int i;
++
++	writel_relaxed(0, drv->tcs_base + RSC_DRV_IRQ_ENABLE);
++
++	irq_status = readl_relaxed(drv->tcs_base + RSC_DRV_IRQ_STATUS);
++	if (irq_status)
++		writel_relaxed(irq_status, drv->tcs_base + RSC_DRV_IRQ_CLEAR);
++
++	for (i = 0; i < drv->num_tcs; i++) {
++		ctrl = read_tcs_reg(drv, RSC_DRV_CONTROL, i);
++		cmd_enable = read_tcs_reg(drv, RSC_DRV_CMD_ENABLE, i);
++		cmd_wait = read_tcs_reg(drv, RSC_DRV_CMD_WAIT_FOR_CMPL, i);
++
++		if (!(ctrl & (TCS_AMC_MODE_TRIGGER | TCS_AMC_MODE_ENABLE)) &&
++		    !cmd_enable && !cmd_wait)
++			continue;
++
++		if (ctrl & TCS_AMC_MODE_TRIGGER) {
++			ctrl &= ~TCS_AMC_MODE_TRIGGER;
++			write_tcs_reg_flush(drv, RSC_DRV_CONTROL, i, ctrl);
++		}
++		if (ctrl & TCS_AMC_MODE_ENABLE) {
++			ctrl &= ~TCS_AMC_MODE_ENABLE;
++			write_tcs_reg_flush(drv, RSC_DRV_CONTROL, i, ctrl);
++		}
++		if (cmd_enable)
++			write_tcs_reg_flush(drv, RSC_DRV_CMD_ENABLE, i, 0);
++		if (cmd_wait)
++			write_tcs_reg_flush(drv, RSC_DRV_CMD_WAIT_FOR_CMPL, i, 0);
++
++		pr_info("rpmh-rsc: %s: cleared stale TCS %d (ctrl=%#x cmd=%#x wait=%#x)\n",
++			drv->name, i, ctrl, cmd_enable, cmd_wait);
++	}
++
++	/* A stopped TCS can still raise a final completion interrupt. */
++	irq_status = readl_relaxed(drv->tcs_base + RSC_DRV_IRQ_STATUS);
++	if (irq_status)
++		writel_relaxed(irq_status, drv->tcs_base + RSC_DRV_IRQ_CLEAR);
++	wmb();
++}
++
++/*
++ * rpmh_rsc_handoff_drain() - can the handed-over controller use interrupts?
++ *
++ * Waits for every TCS to go idle.  When that succeeds the controller can be
++ * driven exactly like on a cold boot, which is what the voters need: their
++ * write must actually be executed and completed, not cancelled by the
++ * fire-and-forget reclaim path.
++ */
++static bool rpmh_rsc_handoff_drain(struct rsc_drv *drv)
++{
++	u32 irq_status;
++	int i, spin;
++
++	writel_relaxed(0, drv->tcs_base + RSC_DRV_IRQ_ENABLE);
++
++	for (i = 0; i < drv->num_tcs; i++) {
++		for (spin = 0; spin < 100; spin++) {
++			if (read_tcs_reg(drv, RSC_DRV_STATUS, i))
++				break;
++			udelay(100);
++		}
++		if (!read_tcs_reg(drv, RSC_DRV_STATUS, i)) {
++			pr_warn("rpmh-rsc: %s: TCS %d still busy after handoff\n",
++				drv->name, i);
++			return false;
++		}
++	}
++
++	irq_status = readl_relaxed(drv->tcs_base + RSC_DRV_IRQ_STATUS);
++	if (irq_status)
++		writel_relaxed(irq_status, drv->tcs_base + RSC_DRV_IRQ_CLEAR);
++	wmb();
++	return true;
+ }
+ 
+ /**
+@@ -236,7 +369,16 @@ static void write_tcs_reg_sync(const struct rsc_drv *drv, int reg, int tcs_id,
+  */
+ static bool tcs_is_free(struct rsc_drv *drv, int tcs_id)
+ {
+-	return !test_bit(tcs_id, drv->tcs_in_use);
++	if (test_bit(tcs_id, drv->tcs_in_use))
++		return false;
++
++	/*
++	 * A TCS left busy by the kernel we replaced is free from the software
++	 * point of view but not from the hardware point of view.  STATUS reads
++	 * zero while a TCS is busy, so do not claim such a TCS until the old
++	 * transfer has actually completed.
++	 */
++	return read_tcs_reg(drv, RSC_DRV_STATUS, tcs_id) != 0;
+ }
+ 
+ /**
+@@ -410,6 +552,9 @@ static void enable_tcs_irq(struct rsc_drv *drv, int tcs_id, bool enable)
+ {
+ 	u32 data;
+ 
++	if (drv->handoff_polling)
++		return;
++
+ 	data = readl_relaxed(drv->tcs_base + RSC_DRV_IRQ_ENABLE);
+ 	if (enable)
+ 		data |= BIT(tcs_id);
+@@ -656,10 +801,98 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
+  *
+  * Return: 0 on success, else -error.
+  */
++
++/*
++ * Polling owns the request only on controllers without a completion IRQ
++ * handler.  A timeout is an error, not an acknowledgement.  Keep an uncertain
++ * TCS reserved and reject subsequent work until the controller is reinitialized.
++ * None of these retry limits can bound an MMIO access that never returns.
++ */
++static bool rpmh_rsc_handoff_wait(struct rsc_drv *drv, int tcs_id, int usec)
++{
++	int i;
++
++	for (i = 0; i < usec / 10; i++) {
++		if (readl_relaxed(drv->tcs_base + RSC_DRV_IRQ_STATUS) & BIT(tcs_id))
++			return true;
++		udelay(10);
++	}
++	return false;
++}
++
++static int rpmh_rsc_handoff_prepare(struct rsc_drv *drv, int tcs_id)
++{
++	int ret;
++
++	ret = write_tcs_reg_sync(drv, RSC_DRV_CMD_ENABLE, tcs_id, 0);
++	if (ret)
++		return ret;
++	ret = write_tcs_reg_sync(drv, RSC_DRV_CMD_WAIT_FOR_CMPL, tcs_id, 0);
++	if (ret)
++		return ret;
++
++	/* Only a completion generated after this submission can acknowledge it. */
++	writel_relaxed(BIT(tcs_id), drv->tcs_base + RSC_DRV_IRQ_CLEAR);
++	if (readl_relaxed(drv->tcs_base + RSC_DRV_IRQ_STATUS) & BIT(tcs_id))
++		return -EIO;
++	return 0;
++}
++
++static int rpmh_rsc_handoff_finish(struct rsc_drv *drv, struct tcs_group *tcs,
++				 int tcs_id, int ret)
++{
++	const struct tcs_request *req;
++	unsigned long flags;
++	u32 ctrl;
++
++	if (!ret && !rpmh_rsc_handoff_wait(drv, tcs_id,
++					 RPMH_HANDOFF_TIMEOUT_US))
++		ret = -ETIMEDOUT;
++
++	if (!ret) {
++		/* Match IRQ completion cleanup before making the TCS reusable. */
++		ret = write_tcs_reg_sync(drv, RSC_DRV_CMD_ENABLE, tcs_id, 0);
++		if (!ret)
++			ret = write_tcs_reg_sync(drv, RSC_DRV_CMD_WAIT_FOR_CMPL,
++						 tcs_id, 0);
++		if (!ret) {
++			ctrl = read_tcs_reg(drv, RSC_DRV_CONTROL, tcs_id);
++			ctrl &= ~TCS_AMC_MODE_TRIGGER;
++			ret = write_tcs_reg_sync(drv, RSC_DRV_CONTROL, tcs_id, ctrl);
++		}
++		if (!ret)
++			writel_relaxed(BIT(tcs_id), drv->tcs_base + RSC_DRV_IRQ_CLEAR);
++	}
++
++	spin_lock_irqsave(&drv->lock, flags);
++	req = tcs->req[tcs_id - tcs->offset];
++	tcs->req[tcs_id - tcs->offset] = NULL;
++	if (WARN_ON(!req))
++		ret = -EIO;
++	if (ret)
++		WRITE_ONCE(drv->handoff_failed, true);
++	else
++		clear_bit(tcs_id, drv->tcs_in_use);
++	spin_unlock_irqrestore(&drv->lock, flags);
++	wake_up(&drv->tcs_wait);
++
++	if (ret) {
++		atomic_inc(&rpmh_handoff_cancel);
++		/* Caller still owns req; no callback happened or remains pending. */
++		return ret;
++	}
++
++	atomic_inc(&rpmh_handoff_ok);
++	rpmh_tx_done(req);
++	return 0;
++}
++
++/* A negative return retains caller ownership and has no pending callback. */
+ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+ {
+ 	struct tcs_group *tcs;
+-	int tcs_id;
++	int tcs_id = -1, ret;
++	long time_left;
+ 
+ 	tcs = get_tcs_for_msg(drv, msg);
+ 	if (IS_ERR(tcs))
+@@ -673,14 +906,35 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+ 		return -EBUSY;
+ 	}
+ 
+-	/* Wait forever for a free tcs. It better be there eventually! */
+-	wait_event_lock_irq(drv->tcs_wait,
+-			    (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
+-			    drv->lock);
++	if (drv->handoff_failed) {
++		spin_unlock_irq(&drv->lock);
++		return -EIO;
++	}
++
++	if (drv->handoff_polling) {
++		time_left = wait_event_lock_irq_timeout(drv->tcs_wait,
++				drv->handoff_failed ||
++				(tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
++				drv->lock,
++				usecs_to_jiffies(RPMH_HANDOFF_TIMEOUT_US));
++		if (!time_left || drv->handoff_failed) {
++			ret = drv->handoff_failed ? -EIO : -ETIMEDOUT;
++			WRITE_ONCE(drv->handoff_failed, true);
++			spin_unlock_irq(&drv->lock);
++			wake_up(&drv->tcs_wait);
++			return ret;
++		}
++	} else {
++		/* Live completions wake waiters when an IRQ releases a TCS. */
++		wait_event_lock_irq(drv->tcs_wait,
++				    (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
++				    drv->lock);
++	}
+ 
+ 	tcs->req[tcs_id - tcs->offset] = msg;
+ 	set_bit(tcs_id, drv->tcs_in_use);
+-	if (msg->state == RPMH_ACTIVE_ONLY_STATE && tcs->type != ACTIVE_TCS) {
++	if (!drv->handoff_polling && msg->state == RPMH_ACTIVE_ONLY_STATE &&
++	    tcs->type != ACTIVE_TCS) {
+ 		/*
+ 		 * Clear previously programmed WAKE commands in selected
+ 		 * repurposed TCS to avoid triggering them. tcs->slots will be
+@@ -700,10 +954,20 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
+ 	 * - The interrupt can't go off until we trigger w/ the last line
+ 	 *   of __tcs_set_trigger() below.
+ 	 */
++	if (drv->handoff_polling) {
++		ret = READ_ONCE(drv->handoff_failed) ? -EIO :
++			rpmh_rsc_handoff_prepare(drv, tcs_id);
++		if (ret)
++			return rpmh_rsc_handoff_finish(drv, tcs, tcs_id, ret);
++	}
++
+ 	__tcs_buffer_write(drv, tcs_id, 0, msg);
+ 	__tcs_set_trigger(drv, tcs_id, true);
+ 	ipc_log_string(drv->ipc_log_ctx, "TCS trigger: m=%d", tcs_id);
+ 
++	if (drv->handoff_polling)
++		return rpmh_rsc_handoff_finish(drv, tcs, tcs_id, 0);
++
+ 	return 0;
+ }
+ 
+@@ -765,6 +1029,9 @@ int rpmh_rsc_write_ctrl_data(struct rsc_drv *drv, const struct tcs_request *msg)
+ 	int tcs_id = 0, cmd_id = 0;
+ 	int ret;
+ 
++	if (READ_ONCE(drv->handoff_failed))
++		return -EIO;
++
+ 	tcs = get_tcs_for_msg(drv, msg);
+ 	if (IS_ERR(tcs))
+ 		return PTR_ERR(tcs);
+@@ -886,10 +1153,10 @@ void rpmh_rsc_debug(struct rsc_drv *drv, struct completion *compl)
+ 	}
+ 
+ 	/*
+-	 * The TCS(s) are busy waiting, we have no way to recover from this.
+-	 * If this debug function is called, we assume it's because timeout
+-	 * has happened.
+-	 * Crash and report.
++	 * Live IRQ requests may reference a caller's stack or a shared batch.
++	 * They cannot be handed to the polling owner or abandoned on return.
++	 * Retain the fatal boundary until live cancellation has its own lifetime
++	 * and error-reporting protocol.
+ 	 */
+ 	BUG_ON(busy);
+ }
+@@ -1032,6 +1299,8 @@ int rpmh_rsc_mode_solver_set(struct rsc_drv *drv, bool enable)
+ 	unsigned long flags;
+ 
+ 	if (spin_trylock_irqsave(&drv->lock, flags)) {
++		if (rpmh_handoff_bypass)
++			enable = false;
+ 		if (!enable || !rpmh_rsc_ctrlr_is_busy(drv)) {
+ 			drv->in_solver_mode = enable;
+ 			trace_rpmh_solver_set(drv, enable);
+@@ -1058,6 +1327,9 @@ int rpmh_rsc_init_fast_path(struct rsc_drv *drv, const struct tcs_request *msg)
+ {
+ 	int tcs_id;
+ 
++	if (READ_ONCE(drv->handoff_failed))
++		return -EIO;
++
+ 	if (!drv->tcs[FAST_PATH_TCS].num_tcs)
+ 		return -ENODEV;
+ 
+@@ -1092,6 +1364,9 @@ int rpmh_rsc_update_fast_path(struct rsc_drv *drv,
+ 	struct tcs_cmd *cmd;
+ 	int retry = 5;
+ 
++	if (READ_ONCE(drv->handoff_failed))
++		return -EIO;
++
+ 	if (!drv->tcs[FAST_PATH_TCS].num_tcs)
+ 		return -ENODEV;
+ 
+@@ -1205,15 +1480,6 @@ static int rpmh_probe_tcs_config(struct platform_device *pdev,
+ 		return ret;
+ 	drv->tcs_base = base + offset;
+ 
+-	config = readl_relaxed(base + DRV_PRNT_CHLD_CONFIG);
+-
+-	max_tcs = config;
+-	max_tcs &= DRV_NUM_TCS_MASK << (DRV_NUM_TCS_SHIFT * drv->id);
+-	max_tcs = max_tcs >> (DRV_NUM_TCS_SHIFT * drv->id);
+-
+-	ncpt = config & (DRV_NCPT_MASK << DRV_NCPT_SHIFT);
+-	ncpt = ncpt >> DRV_NCPT_SHIFT;
+-
+ 	n = of_property_count_u32_elems(dn, "qcom,tcs-config");
+ 	if (n != 2 * TCS_TYPE_NR)
+ 		return -EINVAL;
+@@ -1234,6 +1500,31 @@ static int rpmh_probe_tcs_config(struct platform_device *pdev,
+ 			return -EINVAL;
+ 	}
+ 
++	/*
++	 * QUEST3S_KEXEC_ADOPT: touching the RSC register file without a cold
++	 * boot makes the first synchronous read never return (the block is
++	 * left powered down by the replaced kernel), which stalls the CPU
++	 * until the platform resets the SoC ~20 s later.  Derive the layout
++	 * from DT instead; both values can be overridden from the cmdline.
++	 */
++	if (rpmh_handoff_bypass) {
++		max_tcs = 0;
++		for (i = 0; i < TCS_TYPE_NR; i++)
++			max_tcs += tcs_cfg[i].n;
++		ncpt = handoff_ncpt;
++		pr_info("rpmh-rsc: %s: handoff, tcs layout from DT (max_tcs=%u ncpt=%u)\n",
++			drv->name, max_tcs, ncpt);
++	} else {
++		config = readl_relaxed(base + DRV_PRNT_CHLD_CONFIG);
++
++		max_tcs = config;
++		max_tcs &= DRV_NUM_TCS_MASK << (DRV_NUM_TCS_SHIFT * drv->id);
++		max_tcs = max_tcs >> (DRV_NUM_TCS_SHIFT * drv->id);
++
++		ncpt = config & (DRV_NCPT_MASK << DRV_NCPT_SHIFT);
++		ncpt = ncpt >> DRV_NCPT_SHIFT;
++	}
++
+ 	for (i = 0; i < TCS_TYPE_NR; i++) {
+ 		tcs = &drv->tcs[tcs_cfg[i].type];
+ 		if (tcs->drv)
+@@ -1286,6 +1577,22 @@ static int rpmh_rsc_pd_attach(struct rsc_drv *drv)
+ 	return dev_pm_genpd_add_notifier(drv->dev, &drv->genpd_nb);
+ }
+ 
++/*
++ * QUEST3S_KEXEC_ADOPT: bisection knob.  0 = full probe, N = return right
++ * after the N-th handoff-relevant step so a headset run can tell which
++ * step wedges the handed-over RSC (seen as a reset ~19 s after the jump).
++ */
++static int handoff_probe_stop;
++static int __init handoff_probe_stop_setup(char *str)
++{
++	int v;
++
++	if (kstrtoint(str, 0, &v) == 0)
++		handoff_probe_stop = v;
++	return 1;
++}
++__setup("handoff_probe_stop=", handoff_probe_stop_setup);
++
+ static int rpmh_rsc_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *dn = pdev->dev.of_node;
+@@ -1309,6 +1616,11 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	if (handoff_probe_stop == 1) {
++		pr_info("rpmh-rsc: handoff probe stop=1 (after cmd-db)\n");
++		return 0;
++	}
++
+ 	rpmh_standalone = cmd_db_is_standalone();
+ 	if (rpmh_standalone)
+ 		dev_info(&pdev->dev, "RPMH is running in standalone mode.\n");
+@@ -1340,25 +1652,87 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
+ 	if (IS_ERR(base))
+ 		return PTR_ERR(base);
+ 
++	if (handoff_probe_stop == 4) {
++		pr_info("rpmh-rsc: handoff probe stop=4 (after ioremap)\n");
++		return 0;
++	}
++
+ 	ret = rpmh_probe_tcs_config(pdev, drv, base);
+ 	if (ret)
+ 		return ret;
+ 
++	if (handoff_probe_stop == 2) {
++		pr_info("rpmh-rsc: handoff probe stop=2 (after tcs config)\n");
++		return 0;
++	}
++
+ 	spin_lock_init(&drv->lock);
+ 	init_waitqueue_head(&drv->tcs_wait);
+ 	bitmap_zero(drv->tcs_in_use, MAX_TCS_NR);
+ 
++	/*
++	 * The bootloader does not reset the RSC across the warm handoff.
++	 * Drop command/IRQ state left by the previous kernel before the
++	 * first request can claim a TCS.  In handoff mode even this is
++	 * skipped: the register file of the handed-over RSC never answers
++	 * a synchronous access, so every read (and the write posting that
++	 * precedes it) stalls the CPU until the platform resets the SoC.
++	 */
++	if (!rpmh_handoff_bypass)
++		rpmh_rsc_clear_stale_state(drv);
++	if (rpmh_handoff_bypass)
++		drv->in_solver_mode = false;
++
++	if (handoff_probe_stop == 3) {
++		pr_info("rpmh-rsc: handoff probe stop=3 (after stale-state clear)\n");
++		return 0;
++	}
++
+ 	irq = platform_get_irq(pdev, drv->id);
+ 	if (irq < 0)
+ 		return irq;
+ 
+ 	drv->irq = irq;
+ 
+-	ret = devm_request_irq(&pdev->dev, irq, tcs_tx_done,
+-			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND,
+-			       drv->name, drv);
+-	if (ret)
+-		return ret;
++	if (handoff_probe_stop == 5) {
++		pr_info("rpmh-rsc: handoff probe stop=5 (after irq lookup)\n");
++		return 0;
++	}
++
++	/*
++	 * Prefer the normal interrupt-driven path: if every TCS of the handed
++	 * over controller drains to idle, votes can be issued and completed
++	 * exactly like on a cold boot.  If the controller does not drain, use
++	 * bounded polling without installing a completion IRQ handler.
++	 */
++	/*
++	 * QUEST3S_KEXEC_ADOPT: the accelerator never completes commands that
++	 * were queued by the replaced kernel, and an idle TCS does not prove
++	 * otherwise (the honest drain below still hangs on the first batch).
++	 * Default to bounded polling unless the operator explicitly asks for the
++	 * live path with rpmh_handoff_params.rpmh_handoff_bypass=0.
++	 */
++	if (rpmh_handoff_bypass) {
++		drv->handoff_polling = true;
++		rpmh_handoff_live = false;
++		pr_info("rpmh-rsc: %s: handoff bypass, RSC register file untouched\n",
++			drv->name);
++	} else if (rpmh_rsc_handoff_drain(drv)) {
++		ret = devm_request_irq(&pdev->dev, irq, tcs_tx_done,
++				       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND,
++				       drv->name, drv);
++		if (ret)
++			return ret;
++		rpmh_handoff_live = true;
++		pr_info("rpmh-rsc: %s: handoff live, completion IRQ enabled\n",
++			drv->name);
++	} else {
++		drv->handoff_polling = true;
++		rpmh_handoff_live = false;
++		writel_relaxed(0, drv->tcs_base + RSC_DRV_IRQ_ENABLE);
++		pr_info("rpmh-rsc: %s: drain failed, completion IRQ stays masked\n",
++			drv->name);
++	}
+ 
+ 	drv->dev = &pdev->dev;
+ 	/*
+@@ -1366,10 +1740,23 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
+ 	 * 'HW solver' mode where they can be in autonomous mode executing low
+ 	 * power mode to power down.
+ 	 */
+-	solver_config = readl_relaxed(base + DRV_SOLVER_CONFIG);
+-	solver_config &= DRV_HW_SOLVER_MASK << DRV_HW_SOLVER_SHIFT;
+-	solver_config = solver_config >> DRV_HW_SOLVER_SHIFT;
+-	if (of_find_property(dn, "power-domains", NULL)) {
++	if (rpmh_handoff_bypass) {
++		solver_config = 0;
++	} else {
++		solver_config = readl_relaxed(base + DRV_SOLVER_CONFIG);
++		solver_config &= DRV_HW_SOLVER_MASK << DRV_HW_SOLVER_SHIFT;
++		solver_config = solver_config >> DRV_HW_SOLVER_SHIFT;
++	}
++	if (rpmh_handoff_bypass) {
++		/*
++		 * Attaching the handed-over RSC to its genpd makes genpd run the
++		 * power-on sequence straight away, which wedges the controller
++		 * before the first vote.  Leave the domain alone across the
++		 * handoff: the old kernel already left it powered.
++		 */
++		pr_info("rpmh-rsc: %s: handoff, power domain attach skipped\n",
++			drv->name);
++	} else if (of_find_property(dn, "power-domains", NULL)) {
+ 		ret = rpmh_rsc_pd_attach(drv);
+ 		if (ret == -EPROBE_DEFER) {
+ 			pr_err("Failed to attach RSC %s to domain ret=%d\n", drv->name, ret);
+@@ -1384,9 +1771,15 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
+ 		drv->client.flags |= SOLVER_PRESENT;
+ 	}
+ 
++	if (handoff_probe_stop == 6) {
++		pr_info("rpmh-rsc: handoff probe stop=6 (after syscore/pd attach)\n");
++		return 0;
++	}
++
+ 	/* Enable the active TCS to send requests immediately */
+-	writel_relaxed(drv->tcs[ACTIVE_TCS].mask,
+-		       drv->tcs_base + RSC_DRV_IRQ_ENABLE);
++	if (!drv->handoff_polling)
++		writel_relaxed(drv->tcs[ACTIVE_TCS].mask,
++			       drv->tcs_base + RSC_DRV_IRQ_ENABLE);
+ 
+ 	spin_lock_init(&drv->client.cache_lock);
+ 	INIT_LIST_HEAD(&drv->client.cache);
+@@ -1436,3 +1829,28 @@ arch_initcall(rpmh_driver_init);
+ 
+ MODULE_DESCRIPTION("Qualcomm Technologies, Inc. RPMh Driver");
+ MODULE_LICENSE("GPL v2");
++
++/* QUEST3S handoff diagnostics: expose how many handed-over votes executed. */
++static ssize_t rpmh_handoff_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "mode=%s ok=%d cancel=%d\n",
++			 rpmh_handoff_live ? "live" : "bypass",
++			 atomic_read(&rpmh_handoff_ok),
++			 atomic_read(&rpmh_handoff_cancel));
++}
++
++static struct kobj_attribute rpmh_handoff_attr =
++	__ATTR(rpmh_handoff, 0444, rpmh_handoff_show, NULL);
++
++static int __init rpmh_handoff_sysfs_init(void)
++{
++	return sysfs_create_file(kernel_kobj, &rpmh_handoff_attr.attr);
++}
++late_initcall(rpmh_handoff_sysfs_init);
++
++bool rpmh_rsc_handoff_mode(void)
++{
++	return rpmh_handoff_bypass || rpmh_handoff_live;
++}
++EXPORT_SYMBOL_GPL(rpmh_rsc_handoff_mode);
+diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
+index bb40a49..df81679 100644
+--- a/drivers/soc/qcom/rpmh.c
++++ b/drivers/soc/qcom/rpmh.c
+@@ -69,6 +69,12 @@ struct batch_cache_req {
+ 	struct rpmh_request *rpm_msgs;
+ };
+ 
++/* Handoff: skip hardware RPMh transactions; the previous kernel already
++ * programmed every resource and a write can stall the interconnect.
++ */
++static bool rpmh_handoff_skip_votes __read_mostly;
++module_param_named(handoff_skip_votes, rpmh_handoff_skip_votes, bool, 0644);
++
+ static struct rpmh_ctrlr *get_rpmh_ctrlr(const struct device *dev)
+ {
+ 	struct rsc_drv *drv = dev_get_drvdata(dev->parent);
+@@ -80,6 +86,9 @@ static int check_ctrlr_state(struct rpmh_ctrlr *ctrlr, enum rpmh_state state)
+ {
+ 	int ret = 0;
+ 
++	if (READ_ONCE(ctrlr_to_drv(ctrlr)->handoff_failed))
++		return -EIO;
++
+ 	if (state != RPMH_ACTIVE_ONLY_STATE)
+ 		return ret;
+ 
+@@ -248,6 +257,9 @@ int rpmh_write_async(const struct device *dev, enum rpmh_state state,
+ 	if (rpmh_standalone)
+ 		return 0;
+ 
++	if (rpmh_handoff_skip_votes)
++		return 0;
++
+ 	ret = check_ctrlr_state(ctrlr, state);
+ 	if (ret)
+ 		return ret;
+@@ -263,7 +275,11 @@ int rpmh_write_async(const struct device *dev, enum rpmh_state state,
+ 		return ret;
+ 	}
+ 
+-	return __rpmh_write(dev, state, rpm_msg);
++	ret = __rpmh_write(dev, state, rpm_msg);
++	/* An error leaves ownership here; success may already have freed it. */
++	if (ret)
++		kfree(rpm_msg);
++	return ret;
+ }
+ EXPORT_SYMBOL(rpmh_write_async);
+ 
+@@ -288,6 +304,9 @@ int rpmh_write(const struct device *dev, enum rpmh_state state,
+ 	if (rpmh_standalone)
+ 		return 0;
+ 
++	if (rpmh_handoff_skip_votes)
++		return 0;
++
+ 	ret = check_ctrlr_state(ctrlr, state);
+ 	if (ret)
+ 		return ret;
+@@ -303,7 +322,8 @@ int rpmh_write(const struct device *dev, enum rpmh_state state,
+ 	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
+ 	if (!ret) {
+ 		rpmh_rsc_debug(ctrlr_to_drv(ctrlr), &compl);
+-		return -ETIMEDOUT;
++		/* A live IRQ may still hold this stack request. */
++		BUG_ON(1);
+ 	}
+ 
+ 	return 0;
+@@ -366,13 +386,16 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
+ 	struct completion *compls;
+ 	struct rpmh_ctrlr *ctrlr = get_rpmh_ctrlr(dev);
+ 	unsigned long time_left;
+-	int count = 0;
++	int count = 0, sent = 0;
+ 	int ret, i;
+ 	void *ptr;
+ 
+ 	if (rpmh_standalone)
+ 		return 0;
+ 
++	if (rpmh_handoff_skip_votes)
++		return 0;
++
+ 	ret = check_ctrlr_state(ctrlr, state);
+ 	if (ret)
+ 		return ret;
+@@ -399,7 +422,9 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
+ 	req->rpm_msgs = rpm_msgs;
+ 
+ 	for (i = 0; i < count; i++) {
+-		__fill_rpmh_msg(rpm_msgs + i, state, cmd, n[i]);
++		ret = __fill_rpmh_msg(rpm_msgs + i, state, cmd, n[i]);
++		if (ret)
++			goto out;
+ 		cmd += n[i];
+ 	}
+ 
+@@ -419,22 +444,20 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
+ 			       ret, rpm_msgs[i].msg.cmds[0].addr);
+ 			break;
+ 		}
++		sent++;
+ 	}
+ 
+ 	time_left = RPMH_TIMEOUT_MS;
+-	while (i--) {
++	for (i = 0; i < sent; i++) {
+ 		time_left = wait_for_completion_timeout(&compls[i], time_left);
+ 		if (!time_left) {
+-			/*
+-			 * Better hope they never finish because they'll signal
+-			 * the completion that we're going to free once
+-			 * we've returned from this function.
+-			 */
++			/* Never free a batch while a live IRQ can reference it. */
+ 			rpmh_rsc_debug(ctrlr_to_drv(ctrlr), &compls[i]);
+ 			BUG_ON(1);
+ 		}
+ 	}
+ 
++out:
+ 	kfree(ptr);
+ 
+ 	return ret;
+@@ -467,6 +490,10 @@ int _rpmh_flush(struct rpmh_ctrlr *ctrlr)
+ 	struct cache_req *p;
+ 	int ret = 0;
+ 
++	/* An unsuccessful active request may already be present in this cache. */
++	if (READ_ONCE(ctrlr_to_drv(ctrlr)->handoff_failed))
++		return -EIO;
++
+ 	if (!ctrlr->dirty) {
+ 		pr_debug("Skipping flush, TCS has latest data.\n");
+ 		return ret;
+@@ -517,6 +544,9 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
+ 	if (rpmh_standalone)
+ 		return 0;
+ 
++	if (rpmh_handoff_skip_votes)
++		return 0;
++
+ 	/*
+ 	 * For RSC that don't have solver mode,
+ 	 * rpmh_flush() is only called when we think we're running
+@@ -604,6 +634,9 @@ int rpmh_mode_solver_set(const struct device *dev, bool enable)
+ 	if (rpmh_standalone)
+ 		return 0;
+ 
++	if (rpmh_handoff_skip_votes)
++		return 0;
++
+ 	if (!(ctrlr->flags & SOLVER_PRESENT))
+ 		return -EINVAL;
+ 
+@@ -656,6 +689,9 @@ int rpmh_init_fast_path(const struct device *dev,
+ 	if (rpmh_standalone)
+ 		return 0;
+ 
++	if (rpmh_handoff_skip_votes)
++		return 0;
++
+ 	req.cmds = cmd;
+ 	req.num_cmds = n;
+ 	req.wait_for_compl = 0;
+@@ -685,6 +721,9 @@ int rpmh_update_fast_path(const struct device *dev,
+ 	if (rpmh_standalone)
+ 		return 0;
+ 
++	if (rpmh_handoff_skip_votes)
++		return 0;
++
+ 	req.cmds = cmd;
+ 	req.num_cmds = n;
+ 	req.wait_for_compl = 0;

@@ -1,0 +1,203 @@
+From 1c6821a6d2885b305d8afc962542db390a3d7856 Mon Sep 17 00:00:00 2001
+From: Quest3 Handoff Port <port@localhost>
+Date: Sat, 19 Dec 2026 17:05:21 +0800
+Subject: [PATCH 1/8] arm64: user VA48 with kernel mappings pinned at VA39
+ (port from R73)
+
+---
+ arch/arm64/Kconfig                 |  3 ++-
+ arch/arm64/include/asm/memory.h    | 16 ++++++++++++----
+ arch/arm64/include/asm/processor.h |  3 ++-
+ arch/arm64/kernel/kaslr.c          |  8 ++++++--
+ arch/arm64/mm/init.c               |  3 ++-
+ arch/arm64/mm/mmu.c                |  7 ++++---
+ arch/arm64/mm/proc.S               | 16 +++++++++++++++-
+ mm/util.c                          |  6 ++++++
+ 8 files changed, 49 insertions(+), 13 deletions(-)
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 1340a19..528129c 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -255,7 +255,8 @@ config ARCH_MMAP_RND_BITS_MAX
+        default 30 if ARM64_VA_BITS=47
+        default 29 if ARM64_VA_BITS=48 && ARM64_64K_PAGES
+        default 31 if ARM64_VA_BITS=48 && ARM64_16K_PAGES
+-       default 33 if ARM64_VA_BITS=48
++# 默认 mmap 窗口保留 VA39，随机偏移上限也必须保留 24 位。
++       default 24 if ARM64_VA_BITS=48
+        default 14 if ARM64_64K_PAGES
+        default 16 if ARM64_16K_PAGES
+        default 18
+diff --git a/arch/arm64/include/asm/memory.h b/arch/arm64/include/asm/memory.h
+index 25be898..b0e8f8f 100644
+--- a/arch/arm64/include/asm/memory.h
++++ b/arch/arm64/include/asm/memory.h
+@@ -30,7 +30,7 @@
+  * keep a constant PAGE_OFFSET and "fallback" to using the higher end
+  * of the VMEMMAP where 52-bit support is not available in hardware.
+  */
+-#define VMEMMAP_SIZE ((_PAGE_END(VA_BITS_MIN) - PAGE_OFFSET) \
++#define VMEMMAP_SIZE ((_PAGE_END(KERNEL_VA_BITS) - PAGE_OFFSET) \
+ 			>> (PAGE_SHIFT - STRUCT_PAGE_MAX_SHIFT))
+ 
+ /*
+@@ -41,8 +41,15 @@
+  * VA_BITS - the maximum number of bits for virtual addresses.
+  */
+ #define VA_BITS			(CONFIG_ARM64_VA_BITS)
++/*
++ * 用户态 VA48 / 内核态 VA39。
++ * 内核映射（PAGE_OFFSET/PAGE_END/vmemmap/fixmap/modules）全部固定在
++ * KERNEL_VA_BITS，保持线性映射及 vmemmap 的原有地址布局；
++ * 用户地址宽度仍由 CONFIG_ARM64_VA_BITS 决定。
++ */
++#define KERNEL_VA_BITS		(39)
+ #define _PAGE_OFFSET(va)	(-(UL(1) << (va)))
+-#define PAGE_OFFSET		(_PAGE_OFFSET(VA_BITS))
++#define PAGE_OFFSET		(_PAGE_OFFSET(KERNEL_VA_BITS))
+ #define KIMAGE_VADDR		(MODULES_END)
+ #define MODULES_END		(MODULES_VADDR + MODULES_VSIZE)
+ #define MODULES_VADDR		(KASAN_SHADOW_END)
+@@ -76,7 +83,7 @@
+ #define KASAN_THREAD_SHIFT	1
+ #else
+ #define KASAN_THREAD_SHIFT	0
+-#define KASAN_SHADOW_END	(_PAGE_END(VA_BITS_MIN))
++#define KASAN_SHADOW_END	(_PAGE_END(KERNEL_VA_BITS))
+ #endif /* CONFIG_KASAN */
+ 
+ #define MIN_THREAD_SHIFT	(14 + KASAN_THREAD_SHIFT)
+@@ -165,7 +172,8 @@
+ #include <asm/bug.h>
+ 
+ extern u64			vabits_actual;
+-#define PAGE_END		(_PAGE_END(vabits_actual))
++/* 运行期 vabits_actual = VA_BITS(48)，但内核映射终点固定为 VA39。 */
++#define PAGE_END		(_PAGE_END(KERNEL_VA_BITS))
+ 
+ extern s64			memstart_addr;
+ /* PHYS_OFFSET - the physical address of the start of memory. */
+diff --git a/arch/arm64/include/asm/processor.h b/arch/arm64/include/asm/processor.h
+index 3d1df37..2390328 100644
+--- a/arch/arm64/include/asm/processor.h
++++ b/arch/arm64/include/asm/processor.h
+@@ -53,7 +53,8 @@
+  * TASK_UNMAPPED_BASE - the lower boundary of the mmap VM area.
+  */
+ 
+-#define DEFAULT_MAP_WINDOW_64	(UL(1) << VA_BITS_MIN)
++/* Keep default mmap/stack/PIE below 2^39; high hints may use VA48. */
++#define DEFAULT_MAP_WINDOW_64	(UL(1) << KERNEL_VA_BITS)
+ #define TASK_SIZE_64		(UL(1) << vabits_actual)
+ 
+ #ifdef CONFIG_COMPAT
+diff --git a/arch/arm64/kernel/kaslr.c b/arch/arm64/kernel/kaslr.c
+index 341342b..072cc91 100644
+--- a/arch/arm64/kernel/kaslr.c
++++ b/arch/arm64/kernel/kaslr.c
+@@ -122,8 +122,12 @@ u64 __init kaslr_early_init(void)
+ 	 * let's always round to 2 MB so we don't interfere with the ability to
+ 	 * map using contiguous PTEs
+ 	 */
+-	mask = ((1UL << (VA_BITS_MIN - 2)) - 1) & ~(SZ_2M - 1);
+-	offset = BIT(VA_BITS_MIN - 3) + (seed & mask);
++	/*
++	 * 内核映射固定在 KERNEL_VA_BITS(39)，随机化范围不能按
++	 * VA_BITS_MIN(48) 计算，否则镜像会被放到 VA39 窗口之外。
++	 */
++	mask = ((1UL << (KERNEL_VA_BITS - 2)) - 1) & ~(SZ_2M - 1);
++	offset = BIT(KERNEL_VA_BITS - 3) + (seed & mask);
+ 
+ 	/* use the top 16 bits to randomize the linear region */
+ 	memstart_offset_seed = seed >> 48;
+diff --git a/arch/arm64/mm/init.c b/arch/arm64/mm/init.c
+index 0cbb63c..cf2957c 100644
+--- a/arch/arm64/mm/init.c
++++ b/arch/arm64/mm/init.c
+@@ -341,7 +341,8 @@ static void __init fdt_enforce_memory_region(void)
+ 
+ void __init arm64_memblock_init(void)
+ {
+-	const s64 linear_region_size = BIT(vabits_actual - 1);
++	/* 线性映射大小按 KERNEL_VA_BITS 计算，不随用户态 VA48 变化。 */
++	const s64 linear_region_size = BIT(KERNEL_VA_BITS - 1);
+ 
+ 	/* Handle linux,usable-memory-range property */
+ 	fdt_enforce_memory_region();
+diff --git a/arch/arm64/mm/mmu.c b/arch/arm64/mm/mmu.c
+index 6cafead..6bdd701 100644
+--- a/arch/arm64/mm/mmu.c
++++ b/arch/arm64/mm/mmu.c
+@@ -735,7 +735,7 @@ static void __init map_kernel(pgd_t *pgdp)
+ 		 * with 16k/4 levels, so we can simply reuse the pud level
+ 		 * entry instead.
+ 		 */
+-		BUG_ON(!IS_ENABLED(CONFIG_ARM64_16K_PAGES));
++		/* VA48/VA39 的 4K 四级页表同样复用该 PUD。 */
+ 		bm_pgdp = pgd_offset_pgd(pgdp, FIXADDR_START);
+ 		bm_p4dp = p4d_offset(bm_pgdp, FIXADDR_START);
+ 		bm_pudp = pud_set_fixmap_offset(bm_p4dp, FIXADDR_START);
+@@ -1250,7 +1250,7 @@ void __init early_fixmap_init(void)
+ 		 * share the top level pgd entry, which should only happen on
+ 		 * 16k/4 levels configurations.
+ 		 */
+-		BUG_ON(!IS_ENABLED(CONFIG_ARM64_16K_PAGES));
++		/* VA48/VA39 的 4K 四级页表同样进入共享 PUD 路径。 */
+ 		pudp = pud_offset_kimg(p4dp, addr);
+ 	} else {
+ 		if (p4d_none(p4d))
+@@ -1492,7 +1492,8 @@ static void __remove_pgd_mapping(pgd_t *pgdir, unsigned long start, u64 size)
+ 
+ static bool inside_linear_region(u64 start, u64 size)
+ {
+-	u64 start_linear_pa = __pa(_PAGE_OFFSET(vabits_actual));
++	/* 线性映射起点按固定后的 VA39 PAGE_OFFSET 计算。 */
++	u64 start_linear_pa = __pa(PAGE_OFFSET);
+ 	u64 end_linear_pa = __pa(PAGE_END - 1);
+ 
+ 	if (IS_ENABLED(CONFIG_RANDOMIZE_BASE)) {
+diff --git a/arch/arm64/mm/proc.S b/arch/arm64/mm/proc.S
+index ee43c3c..ff04747 100644
+--- a/arch/arm64/mm/proc.S
++++ b/arch/arm64/mm/proc.S
+@@ -434,7 +434,21 @@ SYM_FUNC_START(__cpu_setup)
+ 	 * Set/prepare TCR and TTBR. TCR_EL1.T1SZ gets further
+ 	 * adjusted if the kernel is compiled with 52bit VA support.
+ 	 */
+-	mov_q	x10, TCR_TxSZ(VA_BITS) | TCR_CACHE_FLAGS | TCR_SMP_FLAGS | \
++	/*
++	 * T0SZ and T1SZ both describe the hardware walk length, and the walk
++	 * length must match the compile-time page table levels. With 4K pages
++	 * and VA_BITS=48 that is four levels, so both halves get 48 bits here
++	 * even though the kernel half only ever uses the top 39.
++	 *
++	 * The 39-bit kernel layout is pinned by PAGE_OFFSET/PAGE_END in
++	 * asm/memory.h instead. Every kernel address has bits[47:39] set, so
++	 * it occupies PGD entry 511 and no other, which a four level walk
++	 * indexes correctly. Shrinking T1SZ to 25 would make the CPU start
++	 * walking at level 1 while the tables are built as level 0, which
++	 * silently mis-decodes the root table.
++	 */
++	mov_q	x10, TCR_TxSZ(VA_BITS) | \
++			TCR_CACHE_FLAGS | TCR_SMP_FLAGS | \
+ 			TCR_TG_FLAGS | TCR_KASLR_FLAGS | TCR_ASID16 | \
+ 			TCR_TBI0 | TCR_A1 | TCR_KASAN_SW_FLAGS | TCR_MTE_FLAGS
+ 
+diff --git a/mm/util.c b/mm/util.c
+index a83f00f..78f2864 100644
+--- a/mm/util.c
++++ b/mm/util.c
+@@ -443,6 +443,12 @@ void arch_pick_mmap_layout(struct mm_struct *mm, struct rlimit *rlim_stack)
+ 		mm->get_unmapped_area = arch_get_unmapped_area;
+ 	} else {
+ 		mm->mmap_base = mmap_base(random_factor, rlim_stack);
++		/*
++		 * 默认 mmap 窗口仍按 VA39 的 STACK_TOP 布置；若随机偏移
++		 * 使 mmap_base 越过 STACK_TOP，回落到一个安全值。
++		 */
++		if (mm->mmap_base >= STACK_TOP)
++			mm->mmap_base = STACK_TOP - (STACK_TOP >> 3);
+ 		mm->get_unmapped_area = arch_get_unmapped_area_topdown;
+ 	}
+ }

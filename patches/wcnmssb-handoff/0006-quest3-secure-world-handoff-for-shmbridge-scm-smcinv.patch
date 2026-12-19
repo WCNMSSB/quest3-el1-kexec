@@ -1,0 +1,3156 @@
+From 9397f785d863c8eabb32c13a6699bde045748f95 Mon Sep 17 00:00:00 2001
+From: Quest3 Handoff Port <port@localhost>
+Date: Sat, 19 Dec 2026 17:05:27 +0800
+Subject: [PATCH 6/8] quest3: secure-world handoff for
+ shmbridge/scm/smcinvoke/tmecom/hwkm/ICE (port from R73)
+
+---
+ drivers/crypto/msm/qce50.c           |   25 +
+ drivers/crypto/msm/qcedev.c          |   18 +
+ drivers/firmware/qcom_scm-smc.c      |  123 ++-
+ drivers/firmware/qcom_scm.c          |    2 +-
+ drivers/firmware/qtee_shmbridge.c    |  526 +++++++++---
+ drivers/soc/qcom/crypto-qti-common.c |    4 +
+ drivers/soc/qcom/crypto-qti-hwkm.c   |   30 +-
+ drivers/soc/qcom/hwkm.c              |   18 +
+ drivers/soc/qcom/smcinvoke.c         | 1168 +++++++++++++++++++++++++-
+ drivers/soc/qcom/tmecom/tmecom.c     |  354 +++++---
+ include/linux/tmecom.h               |   18 +
+ 11 files changed, 2004 insertions(+), 282 deletions(-)
+ create mode 100644 include/linux/tmecom.h
+
+diff --git a/drivers/crypto/msm/qce50.c b/drivers/crypto/msm/qce50.c
+index 09e42b0..6034888 100644
+--- a/drivers/crypto/msm/qce50.c
++++ b/drivers/crypto/msm/qce50.c
+@@ -389,12 +389,27 @@ static int qce_dma_unmap_sg(struct device *dev, struct scatterlist *sg,
+ 	return nents;
+ }
+ 
++
++/* R73 handoff trace: pr_warn + time for the ACM stream to drain before risky steps. */
++static int qce50_handoff_trace_ms = 300;
++module_param_named(handoff_trace_ms, qce50_handoff_trace_ms, int, 0644);
++#define r73_qce50_step(fmt, ...)					\
++	do {								\
++		if (qce50_handoff_trace_ms >= 0) {			\
++			pr_warn("R73_QCE50 " fmt "\n", ##__VA_ARGS__);	\
++			if (qce50_handoff_trace_ms > 0)			\
++				msleep(qce50_handoff_trace_ms);		\
++		}							\
++	} while (0)
++
+ static int _probe_ce_engine(struct qce_device *pce_dev)
+ {
+ 	unsigned int rev;
+ 	unsigned int maj_rev, min_rev, step_rev;
+ 
++	r73_qce50_step("read CRYPTO_VERSION phys=0x%x", pce_dev->phy_iobase);
+ 	rev = readl_relaxed(pce_dev->iobase + CRYPTO_VERSION_REG);
++	r73_qce50_step("CRYPTO_VERSION=0x%08x", rev);
+ 	/*
+ 	 * Ensure previous instructions (setting the GO register)
+ 	 * was completed before checking the version.
+@@ -3317,7 +3332,9 @@ static int qce_sps_init(struct qce_device *pce_dev)
+ {
+ 	int rc = 0, i = 0;
+ 
++	r73_qce50_step("sps get bam");
+ 	rc = qce_sps_get_bam(pce_dev);
++	r73_qce50_step("sps get bam rc=%d", rc);
+ 	if (rc)
+ 		return rc;
+ 	pr_debug("BAM device registered. bam_handle=0x%lx\n",
+@@ -3331,10 +3348,12 @@ static int qce_sps_init(struct qce_device *pce_dev)
+ 		if (pce_dev->ce_bam_info.pipe_pair_index[i] == -1)
+ 			continue;
+ 
++		r73_qce50_step("ep producer op=%d", i);
+ 		rc = qce_sps_init_ep_conn(pce_dev,
+ 			&pce_dev->ce_bam_info.producer[i], i, true);
+ 		if (rc)
+ 			goto sps_connect_producer_err;
++		r73_qce50_step("ep consumer op=%d", i);
+ 		rc = qce_sps_init_ep_conn(pce_dev,
+ 			&pce_dev->ce_bam_info.consumer[i], i, false);
+ 		if (rc)
+@@ -6604,6 +6623,8 @@ void *qce_open(struct platform_device *pdev, int *rc)
+ 		goto err_pce_dev;
+ 	}
+ 
++	r73_qce50_step("dt ok s1_smmu=%d no_clk=%d", pce_dev->enable_s1_smmu,
++		       pce_dev->support_only_core_src_clk);
+ 	if (pce_dev->enable_s1_smmu) {
+ 		if (qce_smmu_init(pce_dev)) {
+ 			*rc = -EIO;
+@@ -6635,10 +6656,12 @@ void *qce_open(struct platform_device *pdev, int *rc)
+ 	if (pce_dev->dummyreq_in_buf == NULL)
+ 		goto err_mem;
+ 
++	r73_qce50_step("mem ok, init clk");
+ 	*rc = __qce_init_clk(pce_dev);
+ 	if (*rc)
+ 		goto err_mem;
+ 	*rc = qce_enable_clk(pce_dev);
++	r73_qce50_step("clk enable rc=%d", *rc);
+ 	if (*rc)
+ 		goto err_enable_clk;
+ 
+@@ -6649,7 +6672,9 @@ void *qce_open(struct platform_device *pdev, int *rc)
+ 	*rc = 0;
+ 
+ 	qce_init_ce_cfg_val(pce_dev);
++	r73_qce50_step("engine ok, sps init");
+ 	*rc  = qce_sps_init(pce_dev);
++	r73_qce50_step("sps init rc=%d", *rc);
+ 	if (*rc)
+ 		goto err;
+ 	qce_setup_ce_sps_data(pce_dev);
+diff --git a/drivers/crypto/msm/qcedev.c b/drivers/crypto/msm/qcedev.c
+index 4235311..d9c1a8f 100644
+--- a/drivers/crypto/msm/qcedev.c
++++ b/drivers/crypto/msm/qcedev.c
+@@ -2537,6 +2537,19 @@ exit_free_qcedev_areq:
+ 	return err;
+ }
+ 
++
++/* R73: trace qcedev probe steps after an EL1 handoff (dev_warn + flush time). */
++static int qcedev_handoff_trace_ms = 300;
++module_param_named(handoff_trace_ms, qcedev_handoff_trace_ms, int, 0644);
++#define r73_qce_step(fmt, ...)						\
++	do {								\
++		if (qcedev_handoff_trace_ms >= 0) {			\
++			pr_warn("R73_QCE " fmt "\n", ##__VA_ARGS__);	\
++			if (qcedev_handoff_trace_ms > 0)		\
++				msleep(qcedev_handoff_trace_ms);	\
++		}							\
++	} while (0)
++
+ static int qcedev_probe_device(struct platform_device *pdev)
+ {
+ 	void *handle = NULL;
+@@ -2613,14 +2626,17 @@ static int qcedev_probe_device(struct platform_device *pdev)
+ 		podev->icc_peak_bw = CRYPTO_PEAK_BW;
+ 	}
+ 
++	r73_qce_step("vote high avg=%u peak=%u", podev->icc_avg_bw, podev->icc_peak_bw);
+ 	rc = icc_set_bw(podev->icc_path, podev->icc_avg_bw,
+ 				podev->icc_peak_bw);
++	r73_qce_step("vote high rc=%d", rc);
+ 	if (rc) {
+ 		pr_err("%s Unable to set high bandwidth\n", __func__);
+ 		goto exit_unregister_bus_scale;
+ 	}
+ 
+ 	handle = qce_open(pdev, &rc);
++	r73_qce_step("qce_open handle=%d rc=%d", handle != NULL, rc);
+ 	if (handle == NULL) {
+ 		rc = -ENODEV;
+ 		goto exit_scale_busbandwidth;
+@@ -2634,7 +2650,9 @@ static int qcedev_probe_device(struct platform_device *pdev)
+ 		goto exit_scale_busbandwidth;
+ 	}
+ 
++	r73_qce_step("irqs off, vote low");
+ 	rc = icc_set_bw(podev->icc_path, 0, 0);
++	r73_qce_step("vote low rc=%d", rc);
+ 	if (rc) {
+ 		pr_err("%s Unable to set to low bandwidth\n", __func__);
+ 		goto exit_qce_close;
+diff --git a/drivers/firmware/qcom_scm-smc.c b/drivers/firmware/qcom_scm-smc.c
+index 0dd339b..f450ee1 100644
+--- a/drivers/firmware/qcom_scm-smc.c
++++ b/drivers/firmware/qcom_scm-smc.c
+@@ -6,6 +6,8 @@
+ #include <linux/errno.h>
+ #include <linux/delay.h>
+ #include <linux/mutex.h>
++#include <linux/moduleparam.h>
++#include <linux/sched.h>
+ #include <linux/slab.h>
+ #include <linux/types.h>
+ #include <linux/qcom_scm.h>
+@@ -25,6 +27,36 @@ struct arm_smccc_args {
+ 
+ static DEFINE_MUTEX(qcom_scm_lock);
+ 
++/* R70 experiment only: never unwind a non-atomic call of unknown completion. */
++static bool r70_fail_stop;
++module_param_named(r70_fail_stop, r70_fail_stop, bool, 0444);
++MODULE_PARM_DESC(r70_fail_stop,
++	"R70: park unresolved non-atomic SCM calls until the external deadman resets");
++static bool r70_fail_stop_latched;
++
++/* Private to the qcom-scm composite module; no exported interface. */
++bool qcom_scm_r70_fail_stop_enabled(void);
++bool qcom_scm_r70_fail_stop_enabled(void)
++{
++	return READ_ONCE(r70_fail_stop);
++}
++
++static void __noreturn scm_r70_park(const struct arm_smccc_args *original,
++				  const struct arm_smccc_args *active,
++				  const struct arm_smccc_res *res,
++				  const char *reason, int error)
++{
++	/* qcom_scm_lock and all inner/outer buffer owners stay on this stack. */
++	WRITE_ONCE(r70_fail_stop_latched, true);
++	pr_emerg("qcom_scm: R70 fail-stop %s original=%#lx active=%#lx a0=%ld local=%d; retaining resources\n",
++		 reason, original->args[0], active->args[0], (long)res->a0,
++		 error);
++	for (;;) {
++		set_current_state(TASK_UNINTERRUPTIBLE);
++		schedule();
++	}
++}
++
+ #define QCOM_SCM_EBUSY_WAIT_MS 30
+ #define QCOM_SCM_EBUSY_MAX_RETRY 20
+ 
+@@ -58,7 +90,7 @@ static void __scm_smc_do_quirk(const struct arm_smccc_args *smc,
+ 
+ static void fill_wq_resume_args(struct arm_smccc_args *resume, u32 smc_call_ctx)
+ {
+-	memset(resume->args, 0, ARRAY_SIZE(resume->args));
++	memset(resume->args, 0, sizeof(resume->args));
+ 
+ 	resume->args[0] = ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL,
+ 			 ARM_SMCCC_SMC_64, ARM_SMCCC_OWNER_SIP,
+@@ -71,7 +103,7 @@ static void fill_wq_resume_args(struct arm_smccc_args *resume, u32 smc_call_ctx)
+ 
+ static void fill_wq_wake_ack_args(struct arm_smccc_args *wake_ack, u32 smc_call_ctx)
+ {
+-	memset(wake_ack->args, 0, ARRAY_SIZE(wake_ack->args));
++	memset(wake_ack->args, 0, sizeof(wake_ack->args));
+ 
+ 	wake_ack->args[0] = ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL,
+ 			 ARM_SMCCC_SMC_64, ARM_SMCCC_OWNER_SIP,
+@@ -84,7 +116,7 @@ static void fill_wq_wake_ack_args(struct arm_smccc_args *wake_ack, u32 smc_call_
+ 
+ static void fill_get_wq_ctx_args(struct arm_smccc_args *get_wq_ctx)
+ {
+-	memset(get_wq_ctx->args, 0, ARRAY_SIZE(get_wq_ctx->args));
++	memset(get_wq_ctx->args, 0, sizeof(get_wq_ctx->args));
+ 
+ 	get_wq_ctx->args[0] = ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL,
+ 			 ARM_SMCCC_SMC_64, ARM_SMCCC_OWNER_SIP,
+@@ -97,6 +129,9 @@ int scm_get_wq_ctx(u32 *wq_ctx, u32 *flags, u32 *more_pending)
+ 	struct arm_smccc_args get_wq_ctx = {0};
+ 	struct arm_smccc_res get_wq_res;
+ 
++	if (READ_ONCE(r70_fail_stop_latched))
++		return -ESHUTDOWN;
++
+ 	fill_get_wq_ctx_args(&get_wq_ctx);
+ 
+ 	__scm_smc_do_quirk(&get_wq_ctx, &get_wq_res);
+@@ -119,24 +154,41 @@ static int scm_smc_do_quirk(struct device *dev, struct arm_smccc_args *smc,
+ 	struct qcom_scm *qscm;
+ 	struct arm_smccc_args original = *smc;
+ 	u32 wq_ctx, smc_call_ctx, flags;
++	bool continuation = false;
+ 
+ 	do {
+ 		__scm_smc_do_quirk(smc, res);
+ 
+ 		if (IS_WAITQ_SLEEP_OR_WAKE(res)) {
++			continuation = true;
+ 			wq_ctx = res->a1;
+ 			smc_call_ctx = res->a2;
+ 			flags = res->a3;
+ 
+-			if (!dev)
++			if (!dev) {
++				if (READ_ONCE(r70_fail_stop))
++					scm_r70_park(&original, smc, res,
++						     "WAITQ no device", -EPROBE_DEFER);
+ 				return -EPROBE_DEFER;
++			}
+ 
+ 			qscm = dev_get_drvdata(dev);
++			if (!qscm) {
++				if (READ_ONCE(r70_fail_stop))
++					scm_r70_park(&original, smc, res,
++						     "WAITQ no driver data", -ENODEV);
++				return -ENODEV;
++			}
+ 			wq = qcom_scm_lookup_wq(qscm, wq_ctx);
+ 			if (IS_ERR_OR_NULL(wq)) {
+-				pr_err("No waitqueue found for wq_ctx %d: %d\n",
+-						wq_ctx, PTR_ERR(wq));
+-				return PTR_ERR(wq);
++				int error = wq ? PTR_ERR(wq) : -ENODEV;
++
++				pr_err("No waitqueue found for wq_ctx %u: %d\n",
++				       wq_ctx, error);
++				if (READ_ONCE(r70_fail_stop))
++					scm_r70_park(&original, smc, res,
++						     "WAITQ lookup", error);
++				return error;
+ 			}
+ 
+ 			if (res->a0 == QCOM_SCM_WAITQ_SLEEP) {
+@@ -149,10 +201,17 @@ static int scm_smc_do_quirk(struct device *dev, struct arm_smccc_args *smc,
+ 				continue;
+ 			}
+ 		} else if ((long)res->a0 < 0) {
+-			/* Error, return to caller with original SMC call */
++			/* A RESUME/ACK error does not prove original completion. */
++			if (continuation && READ_ONCE(r70_fail_stop))
++				scm_r70_park(&original, smc, res,
++					     "WAITQ continuation error", 0);
++			/* Direct original-command terminal errors retain normal policy. */
+ 			*smc = original;
+ 			break;
+ 		} else {
++			if (res->a0 && READ_ONCE(r70_fail_stop))
++				scm_r70_park(&original, smc, res,
++					     "unknown positive response", 0);
+ 			/*
+ 			 * Success.
+ 			 * wq will be set only if a prior WAKE happened.
+@@ -174,12 +233,17 @@ static int __scm_smc_do(struct device *dev, struct arm_smccc_args *smc,
+ 	int ret, retry_count = 0;
+ 
+ 	if (call_type == QCOM_SCM_CALL_ATOMIC) {
++		/* Register-only probe/reset users must never enter a sleeping park. */
+ 		__scm_smc_do_quirk(smc, res);
+ 		return 0;
+ 	}
+ 
+ 	do {
+ 		mutex_lock(&qcom_scm_lock);
++		if (READ_ONCE(r70_fail_stop_latched)) {
++			mutex_unlock(&qcom_scm_lock);
++			return -ESHUTDOWN;
++		}
+ 		ret = scm_smc_do_quirk(dev, smc, res);
+ 		mutex_unlock(&qcom_scm_lock);
+ 		if (ret)
+@@ -203,8 +267,9 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,
+ 	int arglen = desc->arginfo & 0xf;
+ 	int i, ret;
+ 	struct qtee_shm shm = {0};
+-	bool use_qtee_shmbridge;
+-	size_t alloc_len;
++	dma_addr_t ext_args_dma = 0;
++	bool use_qtee_shmbridge = false;
++	size_t alloc_len = 0;
+ 	const bool atomic = (call_type == QCOM_SCM_CALL_ATOMIC);
+ 	gfp_t flag = atomic ? GFP_ATOMIC : GFP_NOIO;
+ 	u32 smccc_call_type = atomic ? ARM_SMCCC_FAST_CALL : ARM_SMCCC_STD_CALL;
+@@ -213,6 +278,10 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,
+ 	struct arm_smccc_res smc_res;
+ 	struct arm_smccc_args smc = {0};
+ 
++	/* A rejected new call has not lent any of its buffers to firmware. */
++	if (!atomic && READ_ONCE(r70_fail_stop_latched))
++		return -ESHUTDOWN;
++
+ 	smc.args[0] = ARM_SMCCC_CALL_VAL(
+ 		smccc_call_type,
+ 		qcom_smccc_convention,
+@@ -253,25 +322,35 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,
+ 						      SCM_SMC_FIRST_EXT_IDX]);
+ 		}
+ 
+-		shm.paddr = dma_map_single(dev, shm.vaddr, alloc_len,
+-					   DMA_TO_DEVICE);
+-
+-		if (dma_mapping_error(dev, shm.paddr)) {
+-			if (use_qtee_shmbridge)
+-				qtee_shmbridge_free_shm(&shm);
+-			else
+-				kfree(shm.vaddr);
+-			return -ENOMEM;
++		if (use_qtee_shmbridge)
++			qtee_shmbridge_flush_shm_buf(&shm);
++		/* Preserve the bridge's physical identity and its independent mapping. */
++		ext_args_dma = dma_map_single(dev, shm.vaddr, alloc_len,
++					       DMA_TO_DEVICE);
++
++		if (dma_mapping_error(dev, ext_args_dma)) {
++			ret = -ENOMEM;
++			goto out_free;
++		}
++		/* R70 has no firmware address-domain contract for translated aliases. */
++		if (!atomic && READ_ONCE(r70_fail_stop) &&
++		    ext_args_dma != virt_to_phys(shm.vaddr)) {
++			pr_err("qcom_scm: R70 requires identity extarg DMA mapping; no dispatch\n");
++			ret = -EOPNOTSUPP;
++			goto out_unmap;
+ 		}
+ 
+-		smc.args[SCM_SMC_LAST_REG_IDX] = shm.paddr;
++		smc.args[SCM_SMC_LAST_REG_IDX] = ext_args_dma;
+ 	}
+ 
+ 	ret = __scm_smc_do(dev, &smc, &smc_res, call_type);
+-	/* ret error check follows shm cleanup */
++	/* In R70 fail-stop mode an unresolved non-atomic call cannot reach here. */
+ 
++out_unmap:
++	if (shm.vaddr)
++		dma_unmap_single(dev, ext_args_dma, alloc_len, DMA_TO_DEVICE);
++out_free:
+ 	if (shm.vaddr) {
+-		dma_unmap_single(dev, shm.paddr, alloc_len, DMA_TO_DEVICE);
+ 		if (use_qtee_shmbridge)
+ 			qtee_shmbridge_free_shm(&shm);
+ 		else
+diff --git a/drivers/firmware/qcom_scm.c b/drivers/firmware/qcom_scm.c
+index 30e3983..6add175 100644
+--- a/drivers/firmware/qcom_scm.c
++++ b/drivers/firmware/qcom_scm.c
+@@ -2685,7 +2685,7 @@ struct completion *qcom_scm_lookup_wq(struct qcom_scm *scm, u32 wq_ctx)
+ 	init_completion(wq);
+ 
+ 	err = idr_alloc_u32(&scm->waitq.idr, wq, &wq_ctx_idr,
+-			    (wq_ctx_idr < U32_MAX ? : U32_MAX), GFP_ATOMIC);
++			    wq_ctx, GFP_ATOMIC);
+ 	if (err < 0) {
+ 		devm_kfree(scm->dev, wq);
+ 		wq = ERR_PTR(err);
+diff --git a/drivers/firmware/qtee_shmbridge.c b/drivers/firmware/qtee_shmbridge.c
+index b2c9a9a..bf800ef 100644
+--- a/drivers/firmware/qtee_shmbridge.c
++++ b/drivers/firmware/qtee_shmbridge.c
+@@ -8,6 +8,9 @@
+ #include <linux/module.h>
+ #include <linux/device.h>
+ #include <linux/slab.h>
++#include <linux/mm.h>
++#include <linux/io.h>
++#include <linux/overflow.h>
+ #include <linux/genalloc.h>
+ #include <linux/platform_device.h>
+ #include <linux/mod_devicetable.h>
+@@ -22,6 +25,9 @@
+ 
+ #include "qtee_shmbridge_internal.h"
+ 
++/* Private to the qcom-scm composite module; no exported interface. */
++extern bool qcom_scm_r70_fail_stop_enabled(void);
++
+ #define DEFAULT_BRIDGE_SIZE	SZ_4M	/*4M*/
+ #define MIN_BRIDGE_SIZE		SZ_4K   /*4K*/
+ 
+@@ -65,12 +71,16 @@
+ 
+ struct bridge_info {
+ 	phys_addr_t paddr;
++	dma_addr_t dma_addr;
+ 	void *vaddr;
+ 	size_t size;
+ 	uint64_t handle;
+ 	int min_alloc_order;
+ 	struct gen_pool *genpool;
+ 	struct device *dev;
++	bool created_here;
++	bool create_attempted;
++	bool quarantined;
+ };
+ 
+ struct bridge_list {
+@@ -97,54 +107,107 @@ enum CMA_HEAP_TYPE {
+ };
+ 
+ static struct bridge_info default_bridge;
+-static struct bridge_list bridge_list_head;
++static struct bridge_list bridge_list_head = {
++	.head = LIST_HEAD_INIT(bridge_list_head.head),
++	.lock = __MUTEX_INITIALIZER(bridge_list_head.lock),
++};
++static DEFINE_MUTEX(qtee_shmbridge_init_lock);
++/* Firmware enablement is separate from availability of the default pool. */
+ static bool qtee_shmbridge_enabled;
++static bool qtee_shmbridge_pool_ready;
+ static bool support_hyp;
+ 
+-/* enable shared memory bridge mechanism in HYP */
+-static int32_t qtee_shmbridge_enable(bool enable)
++/* Stable diagnostic values for the opt-in default-bridge checkpoint. */
++enum handoff_shmbridge_stage {
++	HANDOFF_UNSEEN = 0,
++	HANDOFF_DEFERRED = 1,
++	HANDOFF_PREPARE = 2,
++	HANDOFF_ENABLE_ENTER = 3,
++	HANDOFF_ENABLE_RETURN = 4,
++	HANDOFF_CREATE_ENTER = 5,
++	HANDOFF_CREATE_RETURN = 6,
++	HANDOFF_RTIC_SKIPPED = 7,
++	HANDOFF_READY = 8,
++	HANDOFF_FAILED_CLEAN = 9,
++	HANDOFF_FAILED_QUARANTINED = 10,
++};
++
++static bool handoff_shmbridge_activate;
++static bool handoff_shmbridge_mode;
++static bool handoff_shmbridge_attempted;
++static bool handoff_shmbridge_ready;
++static int handoff_shmbridge_stage;
++static int handoff_shmbridge_rc = -EAGAIN;
++static int handoff_shmbridge_scm_rc = -EAGAIN;
++
++/* The standard bool setter only changes the flag; it never probes or calls SCM. */
++module_param_named(handoff_shmbridge_activate, handoff_shmbridge_activate,
++		   bool, 0600);
++MODULE_PARM_DESC(handoff_shmbridge_activate,
++	"Allow one DT-opted-in default bridge probe; does not trigger probing");
++module_param_named(handoff_shmbridge_mode, handoff_shmbridge_mode, bool, 0444);
++module_param_named(handoff_shmbridge_attempted, handoff_shmbridge_attempted,
++		   bool, 0444);
++module_param_named(handoff_shmbridge_ready, handoff_shmbridge_ready, bool, 0444);
++module_param_named(handoff_shmbridge_stage, handoff_shmbridge_stage, int, 0444);
++module_param_named(handoff_shmbridge_rc, handoff_shmbridge_rc, int, 0444);
++module_param_named(handoff_shmbridge_scm_rc, handoff_shmbridge_scm_rc, int, 0444);
++module_param_named(handoff_shmbridge_quarantined, default_bridge.quarantined,
++		   bool, 0444);
++module_param_named(shmbridge_pool_ready, qtee_shmbridge_pool_ready, bool, 0444);
++MODULE_PARM_DESC(handoff_shmbridge_stage,
++	"0 unseen;1 deferred;2 prepare;3/4 enable;5/6 create;7 skip;8 ready;9 fail;10 quarantine");
++
++static void qtee_shmbridge_handoff_stage(int stage, int rc)
+ {
+-	int32_t ret = 0;
++	if (!READ_ONCE(handoff_shmbridge_mode))
++		return;
++	WRITE_ONCE(handoff_shmbridge_rc, rc);
++	WRITE_ONCE(handoff_shmbridge_stage, stage);
++}
+ 
+-	qtee_shmbridge_enabled = false;
+-	if (!enable) {
+-		pr_warn("shmbridge isn't enabled\n");
+-		return ret;
+-	}
++/* Enable the mechanism; clearing a Linux flag cannot disable firmware. */
++static int32_t qtee_shmbridge_enable(void)
++{
++	int32_t ret;
+ 
++	qtee_shmbridge_handoff_stage(HANDOFF_ENABLE_ENTER, -EINPROGRESS);
++	if (READ_ONCE(handoff_shmbridge_mode))
++		WRITE_ONCE(handoff_shmbridge_scm_rc, -EINPROGRESS);
++	pr_info("qtee shmbridge: ENABLE enter\n");
+ 	ret = qcom_scm_enable_shm_bridge();
++	pr_info("qtee shmbridge: ENABLE return %d\n", ret);
++	if (READ_ONCE(handoff_shmbridge_mode))
++		WRITE_ONCE(handoff_shmbridge_scm_rc, ret);
++	qtee_shmbridge_handoff_stage(HANDOFF_ENABLE_RETURN, ret);
+ 
+ 	if (ret) {
+ 		pr_err("Failed to enable shmbridge, ret = %d\n", ret);
+-
+ 		if (ret == -EIO || ret == SHMBRIDGE_E_NOT_SUPPORTED)
+ 			pr_warn("shmbridge is not supported by this target\n");
+ 		return ret;
+ 	}
+-	qtee_shmbridge_enabled = true;
++	WRITE_ONCE(qtee_shmbridge_enabled, true);
+ 	pr_warn("shmbridge is enabled\n");
+-	return ret;
++	return 0;
+ }
+ 
+ /* Check whether shmbridge mechanism is enabled in HYP or not */
+ bool qtee_shmbridge_is_enabled(void)
+ {
+-	return qtee_shmbridge_enabled;
++	return READ_ONCE(qtee_shmbridge_enabled);
+ }
+ EXPORT_SYMBOL(qtee_shmbridge_is_enabled);
+ 
+-static int32_t qtee_shmbridge_list_add_nolock(phys_addr_t paddr,
+-						uint64_t handle)
++static bool qtee_shmbridge_owned_nolock(uint64_t handle)
+ {
+ 	struct bridge_list_entry *entry;
+ 
+-	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+-	if (!entry)
+-		return -ENOMEM;
+-	entry->handle = handle;
+-	entry->paddr = paddr;
+-	list_add_tail(&entry->list, &bridge_list_head.head);
+-	return 0;
++	/* Entries are published only after this kernel's successful CREATE. */
++	list_for_each_entry(entry, &bridge_list_head.head, list)
++		if (entry->handle == handle)
++			return true;
++	return false;
+ }
+ 
+ static void qtee_shmbridge_list_del_nolock(uint64_t handle)
+@@ -184,18 +247,20 @@ int32_t qtee_shmbridge_query(phys_addr_t paddr)
+ }
+ EXPORT_SYMBOL(qtee_shmbridge_query);
+ 
+-/* Register paddr & size as a bridge, return bridge handle */
+-int32_t qtee_shmbridge_register(
++/* The private initializer can register the default pool before it is ready. */
++static int32_t qtee_shmbridge_register_internal(
+ 		phys_addr_t paddr,
+ 		size_t size,
+ 		uint32_t *ns_vmid_list,
+ 		uint32_t *ns_vm_perm_list,
+ 		uint32_t ns_vmid_num,
+ 		uint32_t tz_perm,
+-		uint64_t *handle)
+-
++		uint64_t *handle,
++		bool *create_attempted)
+ {
++	struct bridge_list_entry *entry = NULL;
+ 	int32_t ret = 0;
++	uint64_t candidate_handle = 0;
+ 	uint64_t pfn_and_ns_perm_flags = 0;
+ 	uint64_t ipfn_and_s_perm_flags = 0;
+ 	uint64_t size_and_flags = 0;
+@@ -203,8 +268,8 @@ int32_t qtee_shmbridge_register(
+ 	uint64_t ns_vmids = 0;
+ 	int i = 0;
+ 
+-	if (!qtee_shmbridge_enabled)
+-		return 0;
++	if (!READ_ONCE(qtee_shmbridge_enabled))
++		return READ_ONCE(handoff_shmbridge_mode) ? -EAGAIN : 0;
+ 
+ 	if (!handle || !ns_vmid_list || !ns_vm_perm_list ||
+ 				ns_vmid_num > MAXSHMVMS) {
+@@ -217,6 +282,13 @@ int32_t qtee_shmbridge_register(
+ 	if (ret)
+ 		goto exit;
+ 
++	/* No allocation may fail after CREATE has established the bridge. */
++	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
++	if (!entry) {
++		ret = -ENOMEM;
++		goto exit;
++	}
++
+ 	for (i = 0; i < ns_vmid_num; i++) {
+ 		ns_perms = UPDATE_NS_PERMS(ns_perms, ns_vm_perm_list[i]);
+ 		ns_vmids = UPDATE_NS_VMIDS(ns_vmids, ns_vmid_list[i]);
+@@ -231,44 +303,84 @@ int32_t qtee_shmbridge_register(
+ 		size_and_flags |= (VM_PERM_R | VM_PERM_W) << 2;
+ 	}
+ 
+-	pr_debug("%s: desc.args[0] %llx, args[1] %llx, args[2] %llx, args[3] %llx\n",
+-		__func__, pfn_and_ns_perm_flags, ipfn_and_s_perm_flags,
+-		size_and_flags, ns_vmids);
+-
++	if (create_attempted) {
++		*create_attempted = true;
++		qtee_shmbridge_handoff_stage(HANDOFF_CREATE_ENTER, -EINPROGRESS);
++		if (READ_ONCE(handoff_shmbridge_mode))
++			WRITE_ONCE(handoff_shmbridge_scm_rc, -EINPROGRESS);
++	}
++	pr_info("qtee shmbridge: CREATE enter paddr=%pa size=%zu\n",
++		&paddr, size);
+ 	ret = qcom_scm_create_shm_bridge(pfn_and_ns_perm_flags,
+ 			ipfn_and_s_perm_flags, size_and_flags, ns_vmids,
+-			handle);
++			&candidate_handle);
++	pr_info("qtee shmbridge: CREATE return %d paddr=%pa size=%zu\n",
++		ret, &paddr, size);
++	if (create_attempted) {
++		if (READ_ONCE(handoff_shmbridge_mode))
++			WRITE_ONCE(handoff_shmbridge_scm_rc, ret);
++		qtee_shmbridge_handoff_stage(HANDOFF_CREATE_RETURN, ret);
++	}
+ 
+ 	if (ret) {
+-		pr_err("create shmbridge failed, ret = %d\n", ret);
++		/* The wrapper may write a handle even on error; do not publish it. */
+ 		if (ret == AC_ERR_SHARED_MEMORY_SINGLE_SOURCE)
+ 			ret = -EEXIST;
+-		else
++		else if (!READ_ONCE(handoff_shmbridge_mode) || ret > 0)
+ 			ret = -EINVAL;
+ 		goto exit;
+ 	}
+ 
+-	ret = qtee_shmbridge_list_add_nolock(paddr, *handle);
++	entry->handle = candidate_handle;
++	entry->paddr = paddr;
++	list_add_tail(&entry->list, &bridge_list_head.head);
++	entry = NULL;
++	*handle = candidate_handle;
+ exit:
++	kfree(entry);
+ 	mutex_unlock(&bridge_list_head.lock);
+ 	return ret;
+ }
++
++/* Register paddr & size as a bridge, return bridge handle. */
++int32_t qtee_shmbridge_register(
++		phys_addr_t paddr,
++		size_t size,
++		uint32_t *ns_vmid_list,
++		uint32_t *ns_vm_perm_list,
++		uint32_t ns_vmid_num,
++		uint32_t tz_perm,
++		uint64_t *handle)
++{
++	/* Acquire the pool and ownership fields published by initialization. */
++	if (!smp_load_acquire(&qtee_shmbridge_pool_ready) &&
++	    READ_ONCE(handoff_shmbridge_mode))
++		return -EAGAIN;
++
++	return qtee_shmbridge_register_internal(paddr, size, ns_vmid_list,
++			ns_vm_perm_list, ns_vmid_num, tz_perm, handle, NULL);
++}
+ EXPORT_SYMBOL(qtee_shmbridge_register);
+ 
+-/* Deregister bridge */
++/* Deregister only a bridge created and recorded by this kernel. */
+ int32_t qtee_shmbridge_deregister(uint64_t handle)
+ {
+ 	int32_t ret = 0;
+ 
+-	if (!qtee_shmbridge_enabled)
+-		return 0;
++	if (!READ_ONCE(qtee_shmbridge_enabled))
++		return READ_ONCE(handoff_shmbridge_mode) ? -EAGAIN : 0;
+ 
+ 	mutex_lock(&bridge_list_head.lock);
++	if (!qtee_shmbridge_owned_nolock(handle)) {
++		ret = -ENOENT;
++		goto exit;
++	}
+ 
++	pr_info("qtee shmbridge: DELETE enter handle=%llu\n", handle);
+ 	ret = qcom_scm_delete_shm_bridge(handle);
+-
++	pr_info("qtee shmbridge: DELETE return %d handle=%llu\n", ret, handle);
+ 	if (ret) {
+-		pr_err("Failed to del bridge %lld, ret = %d\n", handle, ret);
++		pr_err("Failed to del bridge %llu, ret = %d\n", handle, ret);
+ 		goto exit;
+ 	}
+ 	qtee_shmbridge_list_del_nolock(handle);
+@@ -283,41 +395,50 @@ EXPORT_SYMBOL(qtee_shmbridge_deregister);
+ /* Sub-allocate from default kernel bridge created by shmb driver */
+ int32_t qtee_shmbridge_allocate_shm(size_t size, struct qtee_shm *shm)
+ {
+-	int32_t ret = 0;
+ 	unsigned long va;
++	size_t alignment;
+ 
+-	if (IS_ERR_OR_NULL(shm)) {
+-		pr_err("qtee_shm is NULL\n");
+-		ret = -EINVAL;
+-		goto exit;
+-	}
++	if (IS_ERR_OR_NULL(shm))
++		return -EINVAL;
++	memset(shm, 0, sizeof(*shm));
++	if (!size)
++		return -EINVAL;
++	/* Pair with initialization before dereferencing the pool fields. */
++	if (!smp_load_acquire(&qtee_shmbridge_pool_ready))
++		return -EAGAIN;
++	if (!default_bridge.genpool || !default_bridge.vaddr ||
++	    !default_bridge.size || default_bridge.quarantined)
++		return -ENODEV;
++	if (default_bridge.min_alloc_order < 0 ||
++	    default_bridge.min_alloc_order >= BITS_PER_LONG)
++		return -EINVAL;
+ 
++	alignment = (size_t)1 << default_bridge.min_alloc_order;
++	if (size > SIZE_MAX - (alignment - 1))
++		return -EOVERFLOW;
++	size = roundup(size, alignment);
+ 	if (size > default_bridge.size) {
+-		pr_err("requestd size %zu is larger than bridge size %d\n",
++		pr_err("requested size %zu is larger than bridge size %zu\n",
+ 			size, default_bridge.size);
+-		ret = -EINVAL;
+-		goto exit;
++		return -EINVAL;
+ 	}
+ 
+-	size = roundup(size, 1 << default_bridge.min_alloc_order);
+-
+ 	va = gen_pool_alloc(default_bridge.genpool, size);
+ 	if (!va) {
+ 		pr_err("failed to sub-allocate %zu bytes from bridge\n", size);
+-		ret = -ENOMEM;
+-		goto exit;
++		return -ENOMEM;
+ 	}
+ 
+-	memset((void *)va, 0, size);
+ 	shm->vaddr = (void *)va;
+ 	shm->paddr = gen_pool_virt_to_phys(default_bridge.genpool, va);
+ 	shm->size = size;
++	/* The persistent streaming mapping initially belongs to the device. */
++	qtee_shmbridge_inv_shm_buf(shm);
++	memset(shm->vaddr, 0, shm->size);
+ 
+ 	pr_debug("%s: shm->paddr %llx, size %zu\n",
+ 			__func__, (uint64_t)shm->paddr, shm->size);
+-
+-exit:
+-	return ret;
++	return 0;
+ }
+ EXPORT_SYMBOL(qtee_shmbridge_allocate_shm);
+ 
+@@ -325,19 +446,33 @@ EXPORT_SYMBOL(qtee_shmbridge_allocate_shm);
+ /* Free buffer that is sub-allocated from default kernel bridge */
+ void qtee_shmbridge_free_shm(struct qtee_shm *shm)
+ {
+-	if (IS_ERR_OR_NULL(shm) || !shm->vaddr)
++	if (IS_ERR_OR_NULL(shm) || !shm->vaddr || !shm->size ||
++	    !default_bridge.genpool)
+ 		return;
++	/* The caller must have finished remote access before releasing a range. */
++	qtee_shmbridge_inv_shm_buf(shm);
++	memzero_explicit(shm->vaddr, shm->size);
++	qtee_shmbridge_flush_shm_buf(shm);
+ 	gen_pool_free(default_bridge.genpool, (unsigned long)shm->vaddr,
+ 		      shm->size);
++	memset(shm, 0, sizeof(*shm));
+ }
+ EXPORT_SYMBOL(qtee_shmbridge_free_shm);
+ 
++/* Keep the DMA handle distinct from the physical address passed to firmware. */
++static dma_addr_t qtee_shmbridge_dma_addr(const struct qtee_shm *shm)
++{
++	return default_bridge.dma_addr +
++		((unsigned long)shm->vaddr - (unsigned long)default_bridge.vaddr);
++}
++
+ /* cache clean operation for buffer sub-allocated from default bridge */
+ void qtee_shmbridge_flush_shm_buf(struct qtee_shm *shm)
+ {
+ 	if (shm)
+ 		return dma_sync_single_for_device(default_bridge.dev,
+-				shm->paddr, shm->size, DMA_TO_DEVICE);
++				qtee_shmbridge_dma_addr(shm), shm->size,
++				DMA_BIDIRECTIONAL);
+ }
+ EXPORT_SYMBOL(qtee_shmbridge_flush_shm_buf);
+ 
+@@ -346,67 +481,86 @@ void qtee_shmbridge_inv_shm_buf(struct qtee_shm *shm)
+ {
+ 	if (shm)
+ 		return dma_sync_single_for_cpu(default_bridge.dev,
+-				shm->paddr, shm->size, DMA_FROM_DEVICE);
++				qtee_shmbridge_dma_addr(shm), shm->size,
++				DMA_BIDIRECTIONAL);
+ }
+ EXPORT_SYMBOL(qtee_shmbridge_inv_shm_buf);
+ 
+-/*
+- * shared memory bridge initialization
+- *
+- */
++/* Retain the allocation and DMA mapping for the rest of this boot. */
++static void qtee_shmbridge_quarantine(void)
++{
++	WRITE_ONCE(qtee_shmbridge_pool_ready, false);
++	WRITE_ONCE(default_bridge.quarantined, true);
++	pr_err("qtee shmbridge: retaining pool paddr=%pa size=%zu; no delete or reuse\n",
++		&default_bridge.paddr, default_bridge.size);
++}
++
++/* shared memory bridge initialization, serialized by init_lock */
+ static int qtee_shmbridge_init(struct platform_device *pdev)
+ {
+-	int ret = 0;
++	int ret;
+ 	uint32_t custom_bridge_size;
+ 	uint32_t *ns_vm_ids;
+ 	uint32_t ns_vm_ids_hlos[] = {VMID_HLOS};
+ 	uint32_t ns_vm_ids_hyp[] = {};
+-	uint32_t ns_vm_perms[] = {VM_PERM_R|VM_PERM_W};
+-	int mem_protection_enabled = 0;
++	uint32_t ns_vm_perms[] = {VM_PERM_R | VM_PERM_W};
++	int mem_protection_enabled;
+ 
+-	support_hyp = of_property_read_bool((&pdev->dev)->of_node,
+-			"qcom,support-hypervisor");
+-	if (support_hyp)
+-		ns_vm_ids = ns_vm_ids_hyp;
+-	else
+-		ns_vm_ids = ns_vm_ids_hlos;
+-
+-	if (default_bridge.vaddr) {
+-		pr_err("qtee shmbridge is already initialized\n");
++	if (default_bridge.quarantined)
++		return -EIO;
++	if (READ_ONCE(qtee_shmbridge_pool_ready))
+ 		return 0;
+-	}
++	/* An allocated pool alone never proves a successful initialization. */
++	if (default_bridge.vaddr)
++		return -EBUSY;
+ 
+-	ret = of_property_read_u32((&pdev->dev)->of_node,
++	support_hyp = of_property_read_bool(pdev->dev.of_node,
++			"qcom,support-hypervisor");
++	ns_vm_ids = support_hyp ? ns_vm_ids_hyp : ns_vm_ids_hlos;
++
++	ret = of_property_read_u32(pdev->dev.of_node,
+ 		"qcom,custom-bridge-size", &custom_bridge_size);
+-	if (ret)
++	if (ret) {
+ 		default_bridge.size = DEFAULT_BRIDGE_SIZE;
+-	else
+-		default_bridge.size = custom_bridge_size * MIN_BRIDGE_SIZE;
++	} else {
++		if (!custom_bridge_size ||
++		    check_mul_overflow((size_t)custom_bridge_size,
++				       (size_t)MIN_BRIDGE_SIZE, &default_bridge.size))
++			return -EINVAL;
++	}
++	if (get_order(default_bridge.size) >= MAX_ORDER)
++		return -E2BIG;
+ 
+-	pr_err("qtee shmbridge registered default bridge with size %d bytes\n",
++	pr_info("qtee shmbridge: allocating default pool size=%zu\n",
+ 		default_bridge.size);
+-
+-	default_bridge.vaddr = (void *)__get_free_pages(GFP_KERNEL|__GFP_COMP,
++	default_bridge.vaddr = (void *)__get_free_pages(GFP_KERNEL | __GFP_COMP,
+ 				get_order(default_bridge.size));
+ 	if (!default_bridge.vaddr)
+ 		return -ENOMEM;
+ 
+-	default_bridge.paddr = dma_map_single(&pdev->dev,
++	default_bridge.paddr = virt_to_phys(default_bridge.vaddr);
++	default_bridge.dma_addr = dma_map_single(&pdev->dev,
+ 				default_bridge.vaddr, default_bridge.size,
+-				DMA_TO_DEVICE);
+-	if (dma_mapping_error(&pdev->dev, default_bridge.paddr)) {
++				DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(&pdev->dev, default_bridge.dma_addr)) {
+ 		pr_err("dma_map_single() failed\n");
+ 		ret = -ENOMEM;
+ 		goto exit_freebuf;
+ 	}
+ 	default_bridge.dev = &pdev->dev;
++	/* R70 requires one physical backing store, not a translated/bounced alias. */
++	if (qcom_scm_r70_fail_stop_enabled() &&
++	    default_bridge.dma_addr != default_bridge.paddr) {
++		pr_err("qtee shmbridge: R70 requires identity DMA mapping; no ENABLE/CREATE\n");
++		ret = -EOPNOTSUPP;
++		goto exit_unmap;
++	}
+ 
+-	/* create a general mem pool */
+-	default_bridge.min_alloc_order = PAGE_SHIFT; /* 4K page size aligned */
++	default_bridge.min_alloc_order = PAGE_SHIFT;
+ 	default_bridge.genpool = gen_pool_create(
+ 					default_bridge.min_alloc_order, -1);
+ 	if (!default_bridge.genpool) {
+-		pr_err("gen_pool_add_virt() failed\n");
++		pr_err("gen_pool_create() failed\n");
+ 		ret = -ENOMEM;
+ 		goto exit_unmap;
+ 	}
+@@ -414,81 +568,177 @@ static int qtee_shmbridge_init(struct platform_device *pdev)
+ 	gen_pool_set_algo(default_bridge.genpool, gen_pool_best_fit, NULL);
+ 	ret = gen_pool_add_virt(default_bridge.genpool,
+ 			(uintptr_t)default_bridge.vaddr,
+-				default_bridge.paddr, default_bridge.size, -1);
++			default_bridge.paddr, default_bridge.size, -1);
+ 	if (ret) {
+ 		pr_err("gen_pool_add_virt() failed, ret = %d\n", ret);
+ 		goto exit_destroy_pool;
+ 	}
+ 
+-	mutex_init(&bridge_list_head.lock);
+-	INIT_LIST_HEAD(&bridge_list_head.head);
+-
+-	/* temporarily disable shm bridge mechanism */
+-	ret = qtee_shmbridge_enable(true);
++	ret = qtee_shmbridge_enable();
+ 	if (ret) {
+-		/* keep the mem pool and return if failed to enable bridge */
+-		ret = 0;
+-		goto exit;
++		if (READ_ONCE(handoff_shmbridge_mode)) {
++			/* ENABLE has no pool address argument; CREATE was not tried. */
++			if (ret > 0)
++				ret = -EOPNOTSUPP;
++			goto exit_destroy_pool;
++		}
++		/* Preserve the normal boot allocator fallback when ENABLE fails. */
++		smp_store_release(&qtee_shmbridge_pool_ready, true);
++		return 0;
+ 	}
+ 
+-	/*register default bridge*/
+-	if (support_hyp)
+-		ret = qtee_shmbridge_register(default_bridge.paddr,
+-			default_bridge.size, ns_vm_ids,
+-			ns_vm_perms, 0, VM_PERM_R|VM_PERM_W,
+-			&default_bridge.handle);
+-	else
+-		ret = qtee_shmbridge_register(default_bridge.paddr,
+-			default_bridge.size, ns_vm_ids,
+-			ns_vm_perms, 1, VM_PERM_R|VM_PERM_W,
+-			&default_bridge.handle);
+-
++	ret = qtee_shmbridge_register_internal(default_bridge.paddr,
++			default_bridge.size, ns_vm_ids, ns_vm_perms,
++			support_hyp ? 0 : 1, VM_PERM_R | VM_PERM_W,
++			&default_bridge.handle, &default_bridge.create_attempted);
+ 	if (ret) {
+-		pr_err("Failed to register default bridge, size %zu\n",
+-			default_bridge.size);
+-		goto exit_deregister_default_bridge;
++		pr_err("Failed to register default bridge, size %zu, ret %d\n",
++			default_bridge.size, ret);
++		/*
++		 * Neither an error handle nor a duplicate proves ownership.
++		 * Even a local duplicate must not release possibly shared pages.
++		 * Retain ambiguous CREATE outcomes on normal boot as well.
++		 */
++		if (default_bridge.create_attempted || ret == -EEXIST) {
++			qtee_shmbridge_quarantine();
++			return ret;
++		}
++		goto exit_destroy_pool;
+ 	}
+-
+-	pr_debug("qtee shmbridge registered default bridge with size %d bytes\n",
+-			default_bridge.size);
+-
+-	mem_protection_enabled = scm_mem_protection_init_do();
+-	pr_debug("MEM protection %s, %d\n",
+-			(!mem_protection_enabled ? "Enabled" : "Not enabled"),
+-			mem_protection_enabled);
++	default_bridge.created_here = true;
++
++	if (READ_ONCE(handoff_shmbridge_mode)) {
++		qtee_shmbridge_handoff_stage(HANDOFF_RTIC_SKIPPED, 0);
++		pr_info("qtee shmbridge: handoff skips cold-boot RTIC; prior RTIC state unknown\n");
++	} else {
++		/* Normal boot keeps the existing best-effort RTIC notification. */
++		smp_store_release(&qtee_shmbridge_pool_ready, true);
++		pr_info("qtee shmbridge: RTIC enter\n");
++		mem_protection_enabled = scm_mem_protection_init_do();
++		pr_info("qtee shmbridge: RTIC return %d\n", mem_protection_enabled);
++	}
++	/* Publish the initialized pool and its successfully acquired ownership. */
++	smp_store_release(&qtee_shmbridge_pool_ready, true);
+ 	return 0;
+ 
+-exit_deregister_default_bridge:
+-	qtee_shmbridge_deregister(default_bridge.handle);
+-	qtee_shmbridge_enable(false);
+ exit_destroy_pool:
+ 	gen_pool_destroy(default_bridge.genpool);
++	default_bridge.genpool = NULL;
+ exit_unmap:
+-	dma_unmap_single(&pdev->dev, default_bridge.paddr, default_bridge.size,
+-			DMA_TO_DEVICE);
++	dma_unmap_single(&pdev->dev, default_bridge.dma_addr, default_bridge.size,
++			DMA_BIDIRECTIONAL);
++	default_bridge.dev = NULL;
+ exit_freebuf:
+-	free_pages((long)default_bridge.vaddr, get_order(default_bridge.size));
++	free_pages((unsigned long)default_bridge.vaddr,
++		   get_order(default_bridge.size));
+ 	default_bridge.vaddr = NULL;
+-exit:
++	default_bridge.paddr = 0;
++	default_bridge.dma_addr = 0;
+ 	return ret;
+ }
+ 
+ static int qtee_shmbridge_probe(struct platform_device *pdev)
+ {
++	int ret;
++
++	mutex_lock(&qtee_shmbridge_init_lock);
++	WRITE_ONCE(handoff_shmbridge_mode,
++		of_property_read_bool(pdev->dev.of_node, "qcom,handoff-default-only"));
++	if (READ_ONCE(handoff_shmbridge_mode)) {
++		if (READ_ONCE(handoff_shmbridge_attempted)) {
++			ret = READ_ONCE(handoff_shmbridge_rc);
++			goto exit;
++		}
++		if (!READ_ONCE(handoff_shmbridge_activate)) {
++			qtee_shmbridge_handoff_stage(HANDOFF_DEFERRED, -EPROBE_DEFER);
++			ret = -EPROBE_DEFER;
++			goto exit;
++		}
++		/* Never clear this latch, even if activation is toggled again. */
++		WRITE_ONCE(handoff_shmbridge_attempted, true);
++		qtee_shmbridge_handoff_stage(HANDOFF_PREPARE, -EINPROGRESS);
++		/* ENABLE/CREATE dereference the SCM core, so require its cached readiness. */
++		if (!qcom_scm_is_available()) {
++			ret = -ENODEV;
++			qtee_shmbridge_handoff_stage(HANDOFF_FAILED_CLEAN, ret);
++			goto exit;
++		}
++	}
++
++#ifdef CONFIG_ARM64
++	ret = dma_set_mask(&pdev->dev, DMA_BIT_MASK(64));
++	if (ret)
++		goto result;
++#endif
++	ret = qtee_shmbridge_init(pdev);
+ #ifdef CONFIG_ARM64
+-	dma_set_mask(&pdev->dev, DMA_BIT_MASK(64));
++result:
+ #endif
+-	return qtee_shmbridge_init(pdev);
++	if (READ_ONCE(handoff_shmbridge_mode)) {
++		/* No post-activation failure may request another deferred attempt. */
++		if (ret == -EPROBE_DEFER || ret > 0)
++			ret = -EIO;
++		if (!ret && (!default_bridge.created_here ||
++			     !READ_ONCE(qtee_shmbridge_pool_ready)))
++			ret = -EIO;
++		if (ret) {
++			WRITE_ONCE(qtee_shmbridge_pool_ready, false);
++			qtee_shmbridge_handoff_stage(default_bridge.quarantined ?
++				HANDOFF_FAILED_QUARANTINED : HANDOFF_FAILED_CLEAN, ret);
++		} else {
++			qtee_shmbridge_handoff_stage(HANDOFF_READY, 0);
++			WRITE_ONCE(handoff_shmbridge_ready, true);
++			pr_info("qtee shmbridge: handoff default pool ready; full TEE state unverified\n");
++		}
++	}
++exit:
++	mutex_unlock(&qtee_shmbridge_init_lock);
++	return ret;
+ }
+ 
+ static int qtee_shmbridge_remove(struct platform_device *pdev)
+ {
+-	qtee_shmbridge_deregister(default_bridge.handle);
+-	gen_pool_destroy(default_bridge.genpool);
+-	dma_unmap_single(&pdev->dev, default_bridge.paddr, default_bridge.size,
+-			DMA_TO_DEVICE);
+-	free_pages((long)default_bridge.vaddr, get_order(default_bridge.size));
+-	return 0;
++	int ret = 0;
++
++	mutex_lock(&qtee_shmbridge_init_lock);
++	WRITE_ONCE(qtee_shmbridge_pool_ready, false);
++	if (READ_ONCE(handoff_shmbridge_mode)) {
++		/* This checkpoint has no warm-handoff teardown protocol. */
++		WRITE_ONCE(handoff_shmbridge_ready, false);
++		qtee_shmbridge_quarantine();
++		qtee_shmbridge_handoff_stage(HANDOFF_FAILED_QUARANTINED, -EBUSY);
++		goto exit;
++	}
++	if (default_bridge.quarantined) {
++		ret = -EBUSY;
++		goto exit;
++	}
++	if (default_bridge.created_here) {
++		ret = qtee_shmbridge_deregister(default_bridge.handle);
++		if (ret) {
++			qtee_shmbridge_quarantine();
++			goto exit;
++		}
++		default_bridge.created_here = false;
++	}
++	if (default_bridge.genpool) {
++		gen_pool_destroy(default_bridge.genpool);
++		default_bridge.genpool = NULL;
++	}
++	if (default_bridge.vaddr) {
++		dma_unmap_single(&pdev->dev, default_bridge.dma_addr,
++				default_bridge.size, DMA_BIDIRECTIONAL);
++		free_pages((unsigned long)default_bridge.vaddr,
++			   get_order(default_bridge.size));
++		default_bridge.vaddr = NULL;
++	}
++	default_bridge.dev = NULL;
++	default_bridge.paddr = 0;
++	default_bridge.dma_addr = 0;
++	default_bridge.create_attempted = false;
++exit:
++	mutex_unlock(&qtee_shmbridge_init_lock);
++	return ret;
+ }
+ 
+ static const struct of_device_id qtee_shmbridge_of_match[] = {
+diff --git a/drivers/soc/qcom/crypto-qti-common.c b/drivers/soc/qcom/crypto-qti-common.c
+index cc753f9..ebe7e59 100644
+--- a/drivers/soc/qcom/crypto-qti-common.c
++++ b/drivers/soc/qcom/crypto-qti-common.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/crypto-qti-common.h>
+ #include <linux/module.h>
++#include <linux/ufs-crypto-handoff.h>
+ #include "crypto-qti-ice-regs.h"
+ #include "crypto-qti-platform.h"
+ 
+@@ -305,6 +306,8 @@ int crypto_qti_keyslot_program(const struct ice_mmio_data *mmio_data,
+ 	err = crypto_qti_program_key(mmio_data, key, slot,
+ 				data_unit_mask, capid);
+ 	if (err) {
++		/* No compensating CLEAR or caller unwind in the one-shot mode. */
++		ufshcd_crypto_handoff_stop("qti-program", err);
+ 		pr_err("%s: program key failed with error %d\n", __func__, err);
+ 		err = crypto_qti_invalidate_key(mmio_data, slot);
+ 		if (err) {
+@@ -325,6 +328,7 @@ int crypto_qti_keyslot_evict(const struct ice_mmio_data *mmio_data,
+ 
+ 	err = crypto_qti_invalidate_key(mmio_data, slot);
+ 	if (err) {
++		ufshcd_crypto_handoff_stop("qti-evict", err);
+ 		pr_err("%s: invalidate key failed with error %d\n",
+ 			__func__, err);
+ 	}
+diff --git a/drivers/soc/qcom/crypto-qti-hwkm.c b/drivers/soc/qcom/crypto-qti-hwkm.c
+index f69aaf6..7203289 100644
+--- a/drivers/soc/qcom/crypto-qti-hwkm.c
++++ b/drivers/soc/qcom/crypto-qti-hwkm.c
+@@ -13,6 +13,7 @@
+ #include <asm/cacheflush.h>
+ #include <linux/qcom_scm.h>
+ #include <linux/qtee_shmbridge.h>
++#include <linux/ufs-crypto-handoff.h>
+ 
+ #include "crypto-qti-ice-regs.h"
+ #include "crypto-qti-platform.h"
+@@ -34,16 +35,6 @@ union crypto_cfg {
+ static bool qti_hwkm_init_done;
+ int offset;
+ 
+-static void print_key(const struct blk_crypto_key *key,
+-				unsigned int slot)
+-{
+-	int i = 0;
+-
+-	pr_err("%s: Printing key for slot %d\n", __func__, slot);
+-	for (i = 0; i < key->size; i++)
+-		pr_err("key->raw[%d] = 0x%x\n", i, key->raw[i]);
+-}
+-
+ static int crypto_qti_program_hwkm_tz(const struct blk_crypto_key *key,
+ 						unsigned int slot)
+ {
+@@ -60,12 +51,15 @@ static int crypto_qti_program_hwkm_tz(const struct blk_crypto_key *key,
+ 	err = qcom_scm_config_set_ice_key(slot, shm.paddr, key->size,
+ 					0, 0, 0);
+ 	if (err) {
++		/* The SCM layer also parks any unresolved completion below us. */
++		ufshcd_crypto_handoff_stop("scm-set-ice-key", err);
+ 		pr_err("%s:SCM call Error for get contents keyblob: 0x%x\n",
+ 				__func__, err);
+-		print_key(key, slot);
+ 	}
+ 
+ 	qtee_shmbridge_inv_shm_buf(&shm);
++	if (ufshcd_crypto_handoff_enabled())
++		memzero_explicit(shm.vaddr, shm.size);
+ 	qtee_shmbridge_free_shm(&shm);
+ 	return err;
+ }
+@@ -97,6 +91,7 @@ int crypto_qti_get_hwkm_raw_secret_tz(
+ 	err = qcom_scm_derive_raw_secret(shm_key.paddr, wrapped_key_size,
+ 					shm_secret.paddr, secret_size);
+ 	if (err) {
++		ufshcd_crypto_handoff_stop("scm-derive-raw-secret", err);
+ 		pr_err("%s:SCM call error for raw secret: 0x%x\n", __func__, err);
+ 		goto exit;
+ 	}
+@@ -104,6 +99,10 @@ int crypto_qti_get_hwkm_raw_secret_tz(
+ 	qtee_shmbridge_inv_shm_buf(&shm_secret);
+ 	memcpy(secret, shm_secret.vaddr, secret_size);
+ 	qtee_shmbridge_inv_shm_buf(&shm_key);
++	if (ufshcd_crypto_handoff_enabled()) {
++		memzero_explicit(shm_key.vaddr, shm_key.size);
++		memzero_explicit(shm_secret.vaddr, shm_secret.size);
++	}
+ 
+ exit:
+ 	qtee_shmbridge_free_shm(&shm_key);
+@@ -116,8 +115,10 @@ static int crypto_qti_hwkm_evict_slot(unsigned int slot)
+ 	int err = 0;
+ 
+ 	err = qcom_scm_clear_ice_key(slot, 0);
+-	if (err)
++	if (err) {
++		ufshcd_crypto_handoff_stop("scm-clear-ice-key", err);
+ 		pr_err("%s:SCM call Error: 0x%x\n", __func__, err);
++	}
+ 
+ 	return err;
+ }
+@@ -137,17 +138,17 @@ int crypto_qti_program_key(const struct ice_mmio_data *mmio_data,
+ 	if (!qti_hwkm_init_done) {
+ 		err = qti_hwkm_init(mmio_data);
+ 		if (err) {
++			ufshcd_crypto_handoff_stop("hwkm-init", err);
+ 			pr_err("%s: Error with HWKM init %d\n", __func__, err);
+ 			return -EINVAL;
+ 		}
+-		qti_hwkm_init_done = true;
+-
+ 		minor_version = qti_hwkm_get_reg_data(mmio_data->ice_hwkm_mmio,
+ 						QTI_HWKM_ICE_RG_IPCAT_VERSION, MINOR_VERSION_OFFSET,
+ 						MINOR_VERSION_BITS_MASK, ICE_SLAVE);
+ 
+ 		pr_debug("HWKM version is %d.\n", minor_version);
+ 		offset = (minor_version < 1) ? 10 : 0;
++		qti_hwkm_init_done = true;
+ 	}
+ 
+ 	memset(&cfg, 0, sizeof(cfg));
+@@ -201,6 +202,7 @@ EXPORT_SYMBOL(crypto_qti_invalidate_key);
+ 
+ void crypto_qti_disable_platform(void)
+ {
++	ufshcd_crypto_handoff_stop("hwkm-disable", -EPERM);
+ 	qti_hwkm_init_done = false;
+ }
+ EXPORT_SYMBOL(crypto_qti_disable_platform);
+diff --git a/drivers/soc/qcom/hwkm.c b/drivers/soc/qcom/hwkm.c
+index c859adf..61414f7 100644
+--- a/drivers/soc/qcom/hwkm.c
++++ b/drivers/soc/qcom/hwkm.c
+@@ -25,6 +25,8 @@
+ 
+ #include <linux/hwkm.h>
+ #include <linux/tme_hwkm_master.h>
++#include <linux/tmecom.h>
++#include <linux/ufs-crypto-handoff.h>
+ #include "hwkmregs.h"
+ #include "hwkm_serialize.h"
+ #include "crypto-qti-ice-regs.h"
+@@ -99,6 +101,12 @@ static int qti_handle_set_tpkey(const struct hwkm_cmd *cmd_in,
+ 	}
+ 
+ 	status = tme_hwkm_master_broadcast_transportkey(&errinfo);
++	if (ufshcd_crypto_handoff_enabled()) {
++		/* A failed send may already have changed the transport-key domain. */
++		if (status)
++			ufshcd_crypto_handoff_stop("hwkm-tpkey-send", status);
++		return status;
++	}
+ 	if (status) {
+ 		if ((status == -ENODEV) || (status == -EAGAIN)) {
+ 			while (((status == -ENODEV) || (status == -EAGAIN)) &&
+@@ -194,6 +202,15 @@ int qti_hwkm_ice_init_sequence(const struct ice_mmio_data *mmio_data)
+ 	int ret = 0;
+ 	u32 val = 0;
+ 
++	if (ufshcd_crypto_handoff_enabled()) {
++		/* Check transport and passive status before the first HWKM write. */
++		if (!tmecom_ready())
++			return -EPROBE_DEFER;
++		ret = qti_hwkm_check_bist_status(mmio_data);
++		if (ret)
++			return ret;
++	}
++
+ 	//Put ICE in standard mode
+ 	val = ice_readl(mmio_data->ice_base_mmio, ICE_REGS_CONTROL);
+ 	val = val & 0xFFFFFFFE;
+@@ -276,6 +293,7 @@ static int qti_hwkm_set_tpkey(const struct ice_mmio_data *mmio_data)
+ 	cmd_settpkey.dest = KM_MASTER;
+ 	err = qti_hwkm_handle_cmd(&cmd_settpkey, &rsp_settpkey);
+ 	if (err) {
++		ufshcd_crypto_handoff_stop("hwkm-tpkey", err);
+ 		pr_err("%s: Error with Set TP key in master %d\n", __func__,
+ 							err);
+ 		return -EINVAL;
+diff --git a/drivers/soc/qcom/smcinvoke.c b/drivers/soc/qcom/smcinvoke.c
+index 3e9b687..22d6073 100644
+--- a/drivers/soc/qcom/smcinvoke.c
++++ b/drivers/soc/qcom/smcinvoke.c
+@@ -7,6 +7,7 @@
+ #define pr_fmt(fmt) "smcinvoke: %s: " fmt, __func__
+ 
+ #include <linux/module.h>
++#include <linux/cred.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/device.h>
+ #include <linux/platform_device.h>
+@@ -34,6 +35,8 @@
+ #include <soc/qcom/smci_object.h>
+ #include <misc/qseecom_kernel.h>
+ #include <soc/qcom/smci_clientenv.h>
++#include <soc/qcom/smci_appclient.h>
++#include <soc/qcom/smci_apploader.h>
+ 
+ #define CREATE_TRACE_POINTS
+ #include "trace_smcinvoke.h"
+@@ -174,6 +177,107 @@ static unsigned int cb_reqs_inflight;
+ static bool legacy_smc_call;
+ static int invoke_cmd;
+ 
++/* Controlled no-HAL boot diagnostic; this is not a listener implementation. */
++static bool handoff_probe_once;
++module_param(handoff_probe_once, bool, 0444);
++MODULE_PARM_DESC(handoff_probe_once,
++	"Allow ordered REGISTERLEGACY, ClientEnv.open(151), AppClient.getAppObject(keymaster64), app.open(150), GET_VERSION(0x200) once each; retain dispatched state until reset");
++
++enum smcinvoke_handoff_stage {
++	HANDOFF_PROBE_IDLE = 0,
++	HANDOFF_PROBE_ADMITTED = 1,
++	HANDOFF_PROBE_DISPATCHED = 2,
++	HANDOFF_PROBE_COMPLETED = 3,
++	HANDOFF_PROBE_QUARANTINED = 4,
++	HANDOFF_PROBE_PREDISPATCH_FAILED = 5,
++};
++
++struct smcinvoke_handoff_record {
++	unsigned int stage;
++	int host_rc;
++	int object_result;
++	unsigned long long raw_response;
++	unsigned int data;
++	unsigned int attempted;
++	unsigned int quarantined;
++	int ioctl_rc;
++	unsigned int retained_shm;
++	unsigned int retained_objects;
++	unsigned int release_skipped;
++};
++
++#define HANDOFF_RECORD_INITIALIZER { \
++	.host_rc = -EINPROGRESS, .object_result = -EINPROGRESS, \
++	.raw_response = U64_MAX, .data = UINT_MAX, .ioctl_rc = -EINPROGRESS \
++}
++static struct smcinvoke_handoff_record handoff_probe_record = HANDOFF_RECORD_INITIALIZER;
++static struct smcinvoke_handoff_record handoff_open_record = HANDOFF_RECORD_INITIALIZER;
++static struct smcinvoke_handoff_record handoff_app_record = HANDOFF_RECORD_INITIALIZER;
++static struct smcinvoke_handoff_record handoff_km_record = HANDOFF_RECORD_INITIALIZER;
++static struct smcinvoke_handoff_record handoff_version_record = HANDOFF_RECORD_INITIALIZER;
++#undef HANDOFF_RECORD_INITIALIZER
++
++struct smcinvoke_handoff_version {
++	unsigned int response_size;
++	int command_status;
++	unsigned int words[4];
++	unsigned int valid;
++};
++#define HANDOFF_VERSION_INITIALIZER { \
++	.command_status = -EINPROGRESS, \
++	.words = { UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX } \
++}
++static struct smcinvoke_handoff_version handoff_version = HANDOFF_VERSION_INITIALIZER;
++
++/* Reject load-time record overrides too; the parser requires a setter. */
++static int handoff_probe_param_set(const char *val, const struct kernel_param *kp)
++{
++	(void)val;
++	(void)kp;
++	return -EPERM;
++}
++
++static const struct kernel_param_ops handoff_probe_uint_ops = {
++	.set = handoff_probe_param_set,
++	.get = param_get_uint,
++};
++static const struct kernel_param_ops handoff_probe_int_ops = {
++	.set = handoff_probe_param_set,
++	.get = param_get_int,
++};
++static const struct kernel_param_ops handoff_probe_ullong_ops = {
++	.set = handoff_probe_param_set,
++	.get = param_get_ullong,
++};
++#define HANDOFF_PROBE_PARAM(name, type, value) \
++	module_param_cb(name, &handoff_probe_##type##_ops, value, 0444)
++#define HANDOFF_RECORD_PARAMS(prefix, record) \
++	HANDOFF_PROBE_PARAM(prefix##_stage, uint, &(record).stage); \
++	HANDOFF_PROBE_PARAM(prefix##_host_rc, int, &(record).host_rc); \
++	HANDOFF_PROBE_PARAM(prefix##_object_result, int, &(record).object_result); \
++	HANDOFF_PROBE_PARAM(prefix##_raw_response, ullong, &(record).raw_response); \
++	HANDOFF_PROBE_PARAM(prefix##_data, uint, &(record).data); \
++	HANDOFF_PROBE_PARAM(prefix##_attempted, uint, &(record).attempted); \
++	HANDOFF_PROBE_PARAM(prefix##_quarantined, uint, &(record).quarantined); \
++	HANDOFF_PROBE_PARAM(prefix##_ioctl_rc, int, &(record).ioctl_rc); \
++	HANDOFF_PROBE_PARAM(prefix##_retained_shm, uint, &(record).retained_shm); \
++	HANDOFF_PROBE_PARAM(prefix##_retained_objects, uint, &(record).retained_objects); \
++	HANDOFF_PROBE_PARAM(prefix##_release_skipped, uint, &(record).release_skipped)
++HANDOFF_RECORD_PARAMS(handoff_probe, handoff_probe_record);
++HANDOFF_RECORD_PARAMS(handoff_open, handoff_open_record);
++HANDOFF_RECORD_PARAMS(handoff_app, handoff_app_record);
++HANDOFF_RECORD_PARAMS(handoff_km, handoff_km_record);
++HANDOFF_RECORD_PARAMS(handoff_version, handoff_version_record);
++HANDOFF_PROBE_PARAM(handoff_version_response_size, uint, &handoff_version.response_size);
++HANDOFF_PROBE_PARAM(handoff_version_command_status, int, &handoff_version.command_status);
++HANDOFF_PROBE_PARAM(handoff_version_word0, uint, &handoff_version.words[0]);
++HANDOFF_PROBE_PARAM(handoff_version_word1, uint, &handoff_version.words[1]);
++HANDOFF_PROBE_PARAM(handoff_version_word2, uint, &handoff_version.words[2]);
++HANDOFF_PROBE_PARAM(handoff_version_word3, uint, &handoff_version.words[3]);
++HANDOFF_PROBE_PARAM(handoff_version_valid, uint, &handoff_version.valid);
++#undef HANDOFF_RECORD_PARAMS
++#undef HANDOFF_PROBE_PARAM
++
+ static long smcinvoke_ioctl(struct file *, unsigned int, unsigned long);
+ static int smcinvoke_open(struct inode *, struct file *);
+ static int smcinvoke_release(struct inode *, struct file *);
+@@ -216,13 +320,610 @@ struct smcinvoke_tzcb_req {
+ 	union smcinvoke_tz_args args[0];
+ };
+ 
++enum smcinvoke_handoff_role {
++	HANDOFF_ROLE_NONE = 0,
++	HANDOFF_ROLE_CLIENTENV,
++	HANDOFF_ROLE_APPCLIENT,
++	HANDOFF_ROLE_APP_OBJECT,
++	HANDOFF_ROLE_KEYMASTER,
++};
++
+ struct smcinvoke_file_data {
+ 	uint32_t context_type;
+ 	union {
+ 		uint32_t tzhandle;
+ 		uint16_t server_id;
+ 	};
++	/* Only the diagnostic exporter assigns a role and a unique cookie. */
++	enum smcinvoke_handoff_role handoff_role;
++	uint64_t handoff_cookie;
++	bool handoff_published;
++};
++
++/*
++ * The slot owns both allocation descriptors, not just their addresses. Once a
++ * request is dispatched its module reference is deliberately never put. An
++ * ambiguous result retains both allocations; a returned remote reference is
++ * never RELEASEd by this diagnostic, even if FD creation/copyout fails. Target
++ * reset is the end of this experiment; no quiescence or unload claim is made.
++ */
++struct smcinvoke_handoff_slot {
++	struct qtee_shm in_shm;
++	struct qtee_shm out_shm;
++	struct smcinvoke_cmd_req req;
++	union smcinvoke_arg args[2];
++	struct smcinvoke_handoff_record *record;
++	enum smcinvoke_handoff_role output_role;
++	uint32_t target_handle;
++	uint32_t retained_handle;
++	uint64_t input_cookie;
++	uint64_t output_cookie;
++	/* The ioctl holds input_context alive; output_context is identity only. */
++	const struct smcinvoke_file_data *input_context;
++	struct smcinvoke_file_data *output_context;
++	/* This file is held only until publication or local error cleanup. */
++	struct file *pending_file;
++	int pending_fd;
++	/* Host-only fixed GET_VERSION snapshot; never supplied to firmware. */
++	uint8_t *response_snapshot;
++	bool admitted;
++	bool dispatched;
++	bool quarantined;
++	bool module_held;
++	bool copyout_ok;
++	bool output_live;
++};
++static struct smcinvoke_handoff_slot handoff_probe_slot = {
++	.record = &handoff_probe_record,
++	.output_role = HANDOFF_ROLE_CLIENTENV,
++	.target_handle = SMCINVOKE_TZ_ROOT_OBJ,
++	.pending_fd = -1,
++};
++static struct smcinvoke_handoff_slot handoff_open_slot = {
++	.record = &handoff_open_record,
++	.output_role = HANDOFF_ROLE_APPCLIENT,
++	.pending_fd = -1,
++};
++static struct smcinvoke_handoff_slot handoff_app_slot = {
++	.record = &handoff_app_record,
++	.output_role = HANDOFF_ROLE_APP_OBJECT,
++	.pending_fd = -1,
++};
++static struct smcinvoke_handoff_slot handoff_km_slot = {
++	.record = &handoff_km_record,
++	.output_role = HANDOFF_ROLE_KEYMASTER,
++	.pending_fd = -1,
+ };
++static struct smcinvoke_handoff_slot handoff_version_slot = {
++	.record = &handoff_version_record,
++	.pending_fd = -1,
++};
++static DEFINE_MUTEX(handoff_probe_lock);
++/* Monotonic under handoff_probe_lock; at most four contexts are created. */
++static uint64_t handoff_next_cookie;
++
++#define HANDOFF_PROBE_COUNTS SMCI_OBJECT_COUNTS_PACK(1, 0, 0, 1)
++#define HANDOFF_PROBE_CBOR_MIN_SIZE 5
++#define HANDOFF_PROBE_CBOR_MAX_SIZE 17
++#define HANDOFF_OPEN_UID 151U
++#define HANDOFF_APP_NAME "keymaster64"
++#define HANDOFF_APP_NAME_SIZE (sizeof(HANDOFF_APP_NAME) - 1)
++#define HANDOFF_KM_OP 0U
++#define HANDOFF_KM_UID 150U
++#define HANDOFF_VERSION_OP 0U
++#define HANDOFF_VERSION_COMMAND 0x200U
++#define HANDOFF_VERSION_COUNTS SMCI_OBJECT_COUNTS_PACK(1, 1, 0, 0)
++#define HANDOFF_VERSION_CAPACITY 40956U
++#define HANDOFF_VERSION_BI_OFFSET 32U
++#define HANDOFF_VERSION_BO_OFFSET 40U
++#define HANDOFF_VERSION_WIRE_SIZE (HANDOFF_VERSION_BO_OFFSET + HANDOFF_VERSION_CAPACITY)
++
++/* Pure checks/encoding below are suitable for a host-side extracted harness. */
++static bool handoff_probe_request_shape(const struct smcinvoke_file_data *obj,
++		unsigned int cmd, const struct smcinvoke_cmd_req *req)
++{
++	return obj && obj->context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ &&
++		obj->tzhandle == SMCINVOKE_TZ_ROOT_OBJ &&
++		obj->handoff_role == HANDOFF_ROLE_NONE && !obj->handoff_cookie &&
++		!obj->handoff_published && cmd == SMCINVOKE_IOCTL_INVOKE_REQ &&
++		req->op == SMCI_CLIENTENV_OP_REGISTERLEGACY &&
++		req->counts == HANDOFF_PROBE_COUNTS &&
++		req->argsize == sizeof(union smcinvoke_arg);
++}
++
++static bool handoff_probe_clientenv_ready(void)
++{
++	return handoff_probe_slot.copyout_ok &&
++		READ_ONCE(handoff_probe_slot.output_live) &&
++		handoff_probe_slot.dispatched && !handoff_probe_slot.quarantined &&
++		handoff_probe_record.stage == HANDOFF_PROBE_COMPLETED &&
++		!handoff_probe_record.host_rc && !handoff_probe_record.object_result &&
++		handoff_probe_record.raw_response == QSEOS_RESULT_SUCCESS &&
++		!handoff_probe_record.ioctl_rc && handoff_probe_record.attempted == 1 &&
++		TZHANDLE_IS_REMOTE(handoff_probe_slot.retained_handle) &&
++		handoff_probe_slot.retained_handle != SMCINVOKE_TZ_ROOT_OBJ;
++}
++
++static bool handoff_probe_clientenv_file(const struct smcinvoke_file_data *obj)
++{
++	return obj && obj->context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ &&
++		obj->handoff_role == HANDOFF_ROLE_CLIENTENV && obj->handoff_published &&
++		obj->handoff_cookie &&
++		obj->handoff_cookie == handoff_probe_slot.output_cookie &&
++		obj->tzhandle == handoff_probe_slot.retained_handle &&
++		handoff_probe_clientenv_ready();
++}
++
++static bool handoff_open_request_shape(const struct smcinvoke_file_data *obj,
++		unsigned int cmd, const struct smcinvoke_cmd_req *req)
++{
++	return handoff_probe_clientenv_file(obj) &&
++		cmd == SMCINVOKE_IOCTL_INVOKE_REQ && req->op == SMCI_CLIENTENV_OP_OPEN &&
++		req->counts == HANDOFF_PROBE_COUNTS &&
++		req->argsize == sizeof(union smcinvoke_arg);
++}
++
++static bool handoff_open_args_valid(const union smcinvoke_arg *args,
++		__le32 uid, uint32_t real_uid, uint32_t effective_uid)
++{
++	return args && !real_uid && !effective_uid &&
++		args[0].b.size == sizeof(uid) && le32_to_cpu(uid) == HANDOFF_OPEN_UID;
++}
++
++/* Both earlier outputs must remain live for this conservative diagnostic. */
++static bool handoff_open_appclient_ready(void)
++{
++	return handoff_probe_clientenv_ready() &&
++		handoff_open_slot.copyout_ok &&
++		READ_ONCE(handoff_open_slot.output_live) &&
++		handoff_open_slot.dispatched && !handoff_open_slot.quarantined &&
++		handoff_open_slot.output_role == HANDOFF_ROLE_APPCLIENT &&
++		handoff_open_slot.output_cookie && handoff_open_slot.input_cookie &&
++		handoff_open_slot.input_cookie == handoff_probe_slot.output_cookie &&
++		handoff_open_slot.target_handle == handoff_probe_slot.retained_handle &&
++		handoff_open_record.stage == HANDOFF_PROBE_COMPLETED &&
++		!handoff_open_record.host_rc && !handoff_open_record.object_result &&
++		handoff_open_record.raw_response == QSEOS_RESULT_SUCCESS &&
++		!handoff_open_record.ioctl_rc && handoff_open_record.attempted == 1 &&
++		TZHANDLE_IS_REMOTE(handoff_open_slot.retained_handle) &&
++		handoff_open_slot.retained_handle != SMCINVOKE_TZ_ROOT_OBJ &&
++		handoff_open_slot.retained_handle != handoff_probe_slot.retained_handle;
++}
++
++static bool handoff_open_appclient_file(const struct smcinvoke_file_data *obj)
++{
++	return obj && obj->context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ &&
++		obj == READ_ONCE(handoff_open_slot.output_context) &&
++		obj->handoff_role == HANDOFF_ROLE_APPCLIENT && obj->handoff_published &&
++		obj->handoff_cookie &&
++		obj->handoff_cookie == handoff_open_slot.output_cookie &&
++		obj->tzhandle == handoff_open_slot.retained_handle &&
++		handoff_open_appclient_ready();
++}
++
++static bool handoff_app_request_shape(const struct smcinvoke_file_data *obj,
++		unsigned int cmd, const struct smcinvoke_cmd_req *req)
++{
++	return handoff_open_appclient_file(obj) &&
++		cmd == SMCINVOKE_IOCTL_INVOKE_REQ &&
++		req->op == SMCI_APPCLIENT_OP_GETAPPOBJECT &&
++		req->counts == HANDOFF_PROBE_COUNTS &&
++		req->argsize == sizeof(union smcinvoke_arg);
++}
++
++static bool handoff_app_args_valid(const union smcinvoke_arg *args,
++		const uint8_t *app_name, size_t app_name_len,
++		uint32_t real_uid, uint32_t effective_uid)
++{
++	return args && app_name && !real_uid && !effective_uid &&
++		app_name_len == HANDOFF_APP_NAME_SIZE &&
++		args[0].b.size == app_name_len &&
++		!memcmp(app_name, HANDOFF_APP_NAME, HANDOFF_APP_NAME_SIZE);
++}
++
++/* Every earlier output must still be published and live for slots four/five. */
++static bool handoff_app_object_ready(void)
++{
++	return handoff_open_appclient_ready() &&
++		handoff_app_slot.copyout_ok && READ_ONCE(handoff_app_slot.output_live) &&
++		handoff_app_slot.dispatched && !handoff_app_slot.quarantined &&
++		handoff_app_slot.output_role == HANDOFF_ROLE_APP_OBJECT &&
++		handoff_app_slot.output_cookie && handoff_app_slot.input_cookie &&
++		handoff_app_slot.input_cookie == handoff_open_slot.output_cookie &&
++		handoff_app_slot.target_handle == handoff_open_slot.retained_handle &&
++		handoff_app_record.stage == HANDOFF_PROBE_COMPLETED &&
++		!handoff_app_record.host_rc && !handoff_app_record.object_result &&
++		handoff_app_record.raw_response == QSEOS_RESULT_SUCCESS &&
++		!handoff_app_record.ioctl_rc && handoff_app_record.attempted == 1 &&
++		TZHANDLE_IS_REMOTE(handoff_app_slot.retained_handle) &&
++		handoff_app_slot.retained_handle != SMCINVOKE_TZ_ROOT_OBJ &&
++		handoff_app_slot.retained_handle != handoff_probe_slot.retained_handle &&
++		handoff_app_slot.retained_handle != handoff_open_slot.retained_handle;
++}
++
++static bool handoff_app_object_file(const struct smcinvoke_file_data *obj)
++{
++	return obj && obj->context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ &&
++		obj == READ_ONCE(handoff_app_slot.output_context) &&
++		obj->handoff_role == HANDOFF_ROLE_APP_OBJECT && obj->handoff_published &&
++		obj->handoff_cookie && obj->handoff_cookie == handoff_app_slot.output_cookie &&
++		obj->tzhandle == handoff_app_slot.retained_handle &&
++		handoff_app_object_ready();
++}
++
++static bool handoff_km_request_shape(const struct smcinvoke_file_data *obj,
++		unsigned int cmd, const struct smcinvoke_cmd_req *req)
++{
++	return handoff_app_object_file(obj) && cmd == SMCINVOKE_IOCTL_INVOKE_REQ &&
++		req->op == HANDOFF_KM_OP && req->counts == HANDOFF_PROBE_COUNTS &&
++		req->argsize == sizeof(union smcinvoke_arg);
++}
++
++static bool handoff_km_args_valid(const union smcinvoke_arg *args,
++		__le32 uid, uint32_t real_uid, uint32_t effective_uid)
++{
++	return args && !real_uid && !effective_uid &&
++		args[0].b.size == sizeof(uid) && le32_to_cpu(uid) == HANDOFF_KM_UID;
++}
++
++static bool handoff_km_object_ready(void)
++{
++	return handoff_app_object_ready() &&
++		handoff_km_slot.copyout_ok && READ_ONCE(handoff_km_slot.output_live) &&
++		handoff_km_slot.dispatched && !handoff_km_slot.quarantined &&
++		handoff_km_slot.output_role == HANDOFF_ROLE_KEYMASTER &&
++		handoff_km_slot.output_cookie && handoff_km_slot.input_cookie &&
++		handoff_km_slot.input_cookie == handoff_app_slot.output_cookie &&
++		handoff_km_slot.target_handle == handoff_app_slot.retained_handle &&
++		handoff_km_record.stage == HANDOFF_PROBE_COMPLETED &&
++		!handoff_km_record.host_rc && !handoff_km_record.object_result &&
++		handoff_km_record.raw_response == QSEOS_RESULT_SUCCESS &&
++		!handoff_km_record.ioctl_rc && handoff_km_record.attempted == 1 &&
++		TZHANDLE_IS_REMOTE(handoff_km_slot.retained_handle) &&
++		handoff_km_slot.retained_handle != SMCINVOKE_TZ_ROOT_OBJ &&
++		handoff_km_slot.retained_handle != handoff_probe_slot.retained_handle &&
++		handoff_km_slot.retained_handle != handoff_open_slot.retained_handle &&
++		handoff_km_slot.retained_handle != handoff_app_slot.retained_handle;
++}
++
++static bool handoff_km_object_file(const struct smcinvoke_file_data *obj)
++{
++	return obj && obj->context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ &&
++		obj == READ_ONCE(handoff_km_slot.output_context) &&
++		obj->handoff_role == HANDOFF_ROLE_KEYMASTER && obj->handoff_published &&
++		obj->handoff_cookie && obj->handoff_cookie == handoff_km_slot.output_cookie &&
++		obj->tzhandle == handoff_km_slot.retained_handle &&
++		handoff_km_object_ready();
++}
++
++static bool handoff_version_request_shape(const struct smcinvoke_file_data *obj,
++		unsigned int cmd, const struct smcinvoke_cmd_req *req)
++{
++	return handoff_km_object_file(obj) && cmd == SMCINVOKE_IOCTL_INVOKE_REQ &&
++		req->op == HANDOFF_VERSION_OP && req->counts == HANDOFF_VERSION_COUNTS &&
++		req->argsize == sizeof(union smcinvoke_arg);
++}
++
++static bool handoff_version_args_valid(const union smcinvoke_arg *args,
++		__le32 command, uint32_t real_uid, uint32_t effective_uid)
++{
++	return args && !real_uid && !effective_uid &&
++		args[0].b.size == sizeof(command) &&
++		le32_to_cpu(command) == HANDOFF_VERSION_COMMAND &&
++		args[1].b.size == HANDOFF_VERSION_CAPACITY;
++}
++
++static bool handoff_probe_cbor_uint(const uint8_t *cbor, size_t cbor_len,
++		size_t *pos, uint64_t *value)
++{
++	uint64_t decoded = 0, minimum;
++	size_t bytes, i;
++	uint8_t initial;
++
++	if (*pos >= cbor_len)
++		return false;
++	initial = cbor[(*pos)++];
++	if (initial < 24) {
++		*value = initial;
++		return true;
++	}
++	/* Only unsigned integers with their shortest definite encoding. */
++	switch (initial) {
++	case 0x18:
++		bytes = 1;
++		minimum = 24;
++		break;
++	case 0x19:
++		bytes = 2;
++		minimum = 0x100;
++		break;
++	case 0x1a:
++		bytes = 4;
++		minimum = 0x10000;
++		break;
++	case 0x1b:
++		bytes = 8;
++		minimum = 0x100000000ULL;
++		break;
++	default:
++		return false;
++	}
++	if (bytes > cbor_len - *pos)
++		return false;
++	for (i = 0; i < bytes; i++)
++		decoded = (decoded << 8) | cbor[(*pos)++];
++	if (decoded < minimum)
++		return false;
++	*value = decoded;
++	return true;
++}
++
++/* Exactly {1: real UID, 6: nonnegative CLOCK_REALTIME milliseconds}. */
++static int handoff_probe_decode(const uint8_t *cbor, size_t cbor_len,
++		uint32_t *uid, uint64_t *realtime_ms)
++{
++	uint64_t decoded_uid, decoded_time;
++	size_t pos = 2;
++
++	if (!cbor || !uid || !realtime_ms ||
++		cbor_len < HANDOFF_PROBE_CBOR_MIN_SIZE ||
++		cbor_len > HANDOFF_PROBE_CBOR_MAX_SIZE ||
++		cbor[0] != 0xa2 || cbor[1] != 0x01)
++		return -EINVAL;
++	if (!handoff_probe_cbor_uint(cbor, cbor_len, &pos, &decoded_uid) ||
++		decoded_uid > U32_MAX || pos >= cbor_len || cbor[pos++] != 0x06 ||
++		!handoff_probe_cbor_uint(cbor, cbor_len, &pos, &decoded_time) ||
++		decoded_time > S64_MAX || pos != cbor_len)
++		return -EINVAL;
++	/* A near-epoch clock is valid; this bound is not a freshness proof. */
++	*uid = decoded_uid;
++	*realtime_ms = decoded_time;
++	return 0;
++}
++
++static bool handoff_probe_args_valid(const union smcinvoke_arg *args,
++		const uint8_t *cbor, size_t cbor_len,
++		uint32_t real_uid, uint32_t effective_uid)
++{
++	uint32_t uid;
++	uint64_t realtime_ms;
++
++	return args && !real_uid && !effective_uid &&
++		args[0].b.size == cbor_len &&
++		!handoff_probe_decode(cbor, cbor_len, &uid, &realtime_ms) &&
++		uid == real_uid;
++}
++
++static int handoff_probe_encode(uint8_t *buf, size_t buf_size,
++		const uint8_t *cbor, size_t cbor_len)
++{
++	const struct smcinvoke_msg_hdr hdr = {
++		SMCINVOKE_TZ_ROOT_OBJ, SMCI_CLIENTENV_OP_REGISTERLEGACY,
++		HANDOFF_PROBE_COUNTS
++	};
++	union smcinvoke_tz_args args[2] = {0};
++	size_t offset = ALIGN(sizeof(hdr) + sizeof(args), SMCINVOKE_ARGS_ALIGN_SIZE);
++	uint32_t uid;
++	uint64_t realtime_ms;
++
++	if (!buf || handoff_probe_decode(cbor, cbor_len, &uid, &realtime_ms) ||
++		uid || buf_size < offset || cbor_len > buf_size - offset)
++		return -EINVAL;
++	args[0].b.offset = offset;
++	args[0].b.size = cbor_len;
++	memset(buf, 0, offset);
++	memcpy(buf, &hdr, sizeof(hdr));
++	memcpy(buf + sizeof(hdr), args, sizeof(args));
++	memcpy(buf + offset, cbor, cbor_len);
++	return 0;
++}
++
++static int handoff_open_encode(uint8_t *buf, size_t buf_size,
++		uint32_t client_handle, __le32 uid)
++{
++	const struct smcinvoke_msg_hdr hdr = {
++		client_handle, SMCI_CLIENTENV_OP_OPEN, HANDOFF_PROBE_COUNTS
++	};
++	union smcinvoke_tz_args args[2] = {0};
++	size_t offset = ALIGN(sizeof(hdr) + sizeof(args), SMCINVOKE_ARGS_ALIGN_SIZE);
++
++	if (!buf || !TZHANDLE_IS_REMOTE(client_handle) ||
++		client_handle == SMCINVOKE_TZ_ROOT_OBJ ||
++		le32_to_cpu(uid) != HANDOFF_OPEN_UID ||
++		buf_size < offset || sizeof(uid) > buf_size - offset)
++		return -EINVAL;
++	args[0].b.offset = offset;
++	args[0].b.size = sizeof(uid);
++	memset(buf, 0, offset);
++	memcpy(buf, &hdr, sizeof(hdr));
++	memcpy(buf + sizeof(hdr), args, sizeof(args));
++	memcpy(buf + offset, &uid, sizeof(uid));
++	return 0;
++}
++
++/* Firmware may find, load or restart this app; only the fixed UID150 open follows. */
++static int handoff_app_encode(uint8_t *buf, size_t buf_size,
++		uint32_t appclient_handle, const uint8_t *app_name, size_t app_name_len)
++{
++	const struct smcinvoke_msg_hdr hdr = {
++		appclient_handle, SMCI_APPCLIENT_OP_GETAPPOBJECT, HANDOFF_PROBE_COUNTS
++	};
++	union smcinvoke_tz_args args[2] = {0};
++	size_t offset = ALIGN(sizeof(hdr) + sizeof(args), SMCINVOKE_ARGS_ALIGN_SIZE);
++
++	if (!buf || !TZHANDLE_IS_REMOTE(appclient_handle) ||
++		appclient_handle == SMCINVOKE_TZ_ROOT_OBJ || !app_name ||
++		app_name_len != HANDOFF_APP_NAME_SIZE ||
++		memcmp(app_name, HANDOFF_APP_NAME, HANDOFF_APP_NAME_SIZE) ||
++		buf_size < offset || app_name_len > buf_size - offset)
++		return -EINVAL;
++	args[0].b.offset = offset;
++	args[0].b.size = app_name_len;
++	memset(buf, 0, offset);
++	memcpy(buf, &hdr, sizeof(hdr));
++	memcpy(buf + sizeof(hdr), args, sizeof(args));
++	memcpy(buf + offset, app_name, app_name_len);
++	return 0;
++}
++
++/* Stock libkeymasterdeviceutils.so: UID150 open at 0x8b80, GET at 0x8c4c. */
++static int handoff_km_encode(uint8_t *buf, size_t buf_size,
++		uint32_t app_handle, __le32 uid)
++{
++	const __le32 wire[7] = {
++		cpu_to_le32(app_handle), cpu_to_le32(HANDOFF_KM_OP),
++		cpu_to_le32(HANDOFF_PROBE_COUNTS),
++		cpu_to_le32(HANDOFF_VERSION_BI_OFFSET), cpu_to_le32(sizeof(uid)), 0, 0
++	};
++
++	if (!buf || !TZHANDLE_IS_REMOTE(app_handle) ||
++		app_handle == SMCINVOKE_TZ_ROOT_OBJ || le32_to_cpu(uid) != HANDOFF_KM_UID ||
++		buf_size < HANDOFF_VERSION_BI_OFFSET ||
++		sizeof(uid) > buf_size - HANDOFF_VERSION_BI_OFFSET)
++		return -EINVAL;
++	memset(buf, 0, HANDOFF_VERSION_BI_OFFSET);
++	memcpy(buf, wire, sizeof(wire));
++	memcpy(buf + HANDOFF_VERSION_BI_OFFSET, &uid, sizeof(uid));
++	return 0;
++}
++
++/* GET is intended as a query; secure persistent nonmutation is not proven. */
++static int handoff_version_encode(uint8_t *buf, size_t buf_size,
++		uint32_t km_handle, __le32 command)
++{
++	const __le32 wire[7] = {
++		cpu_to_le32(km_handle), cpu_to_le32(HANDOFF_VERSION_OP),
++		cpu_to_le32(HANDOFF_VERSION_COUNTS),
++		cpu_to_le32(HANDOFF_VERSION_BI_OFFSET), cpu_to_le32(sizeof(command)),
++		cpu_to_le32(HANDOFF_VERSION_BO_OFFSET), cpu_to_le32(HANDOFF_VERSION_CAPACITY)
++	};
++
++	if (!buf || !TZHANDLE_IS_REMOTE(km_handle) ||
++		km_handle == SMCINVOKE_TZ_ROOT_OBJ ||
++		le32_to_cpu(command) != HANDOFF_VERSION_COMMAND ||
++		buf_size < HANDOFF_VERSION_WIRE_SIZE)
++		return -EINVAL;
++	memset(buf, 0, HANDOFF_VERSION_WIRE_SIZE);
++	memcpy(buf, wire, sizeof(wire));
++	memcpy(buf + HANDOFF_VERSION_BI_OFFSET, &command, sizeof(command));
++	return 0;
++}
++
++/*
++ * Pure validator: snapshot is host-owned and immutable during this call/copyout.
++ * allocation_size is the ORIGINAL in_shm extent, never a returned descriptor.
++ * A valid command error needs only status (4 bytes); success needs all 20 bytes.
++ * On any malformed/denied response leave every metadata field at its sentinel.
++ */
++static int handoff_version_validate(const uint8_t *snapshot, size_t snapshot_size,
++		size_t allocation_size, uint32_t target_handle, int host_rc,
++		u64 response_type, int object_result, struct smcinvoke_handoff_version *version)
++{
++	struct smcinvoke_handoff_version decoded = HANDOFF_VERSION_INITIALIZER;
++	__le32 wire[7], word;
++	uint32_t size;
++	unsigned int i;
++
++	if (!version)
++		return -EINVAL;
++	*version = decoded;
++	/* No response-buffer reads on host/raw/Object denial, even for metadata. */
++	if (host_rc || response_type != QSEOS_RESULT_SUCCESS || object_result ||
++		!snapshot || !TZHANDLE_IS_REMOTE(target_handle) ||
++		target_handle == SMCINVOKE_TZ_ROOT_OBJ ||
++		snapshot_size < HANDOFF_VERSION_BO_OFFSET ||
++		allocation_size < HANDOFF_VERSION_BO_OFFSET)
++		return -EPROTO;
++	memcpy(wire, snapshot, sizeof(wire));
++	if (le32_to_cpu(wire[0]) != target_handle ||
++		le32_to_cpu(wire[1]) != HANDOFF_VERSION_OP ||
++		le32_to_cpu(wire[2]) != HANDOFF_VERSION_COUNTS ||
++		le32_to_cpu(wire[3]) != HANDOFF_VERSION_BI_OFFSET ||
++		le32_to_cpu(wire[4]) != sizeof(word) ||
++		le32_to_cpu(wire[5]) != HANDOFF_VERSION_BO_OFFSET)
++		return -EPROTO;
++	memcpy(&word, snapshot + HANDOFF_VERSION_BI_OFFSET, sizeof(word));
++	if (le32_to_cpu(word) != HANDOFF_VERSION_COMMAND)
++		return -EPROTO;
++	size = le32_to_cpu(wire[6]);
++	/* Subtraction checks avoid overflow before any BO decode or copy. */
++	if (size < sizeof(word) || size > HANDOFF_VERSION_CAPACITY ||
++		size > allocation_size - HANDOFF_VERSION_BO_OFFSET ||
++		size > snapshot_size - HANDOFF_VERSION_BO_OFFSET)
++		return -EPROTO;
++	memcpy(&word, snapshot + HANDOFF_VERSION_BO_OFFSET, sizeof(word));
++	decoded.command_status = (int32_t)le32_to_cpu(word);
++	if (!decoded.command_status) {
++		if (size < sizeof(word) * 5)
++			return -EPROTO;
++		for (i = 0; i < ARRAY_SIZE(decoded.words); i++) {
++			memcpy(&word, snapshot + HANDOFF_VERSION_BO_OFFSET +
++					(i + 1) * sizeof(word), sizeof(word));
++			decoded.words[i] = le32_to_cpu(word);
++		}
++		decoded.valid = 1;
++	}
++	decoded.response_size = size;
++	*version = decoded;
++	return 0;
++}
++
++static bool handoff_probe_response_complete(int host_rc, u64 response_type)
++{
++	/* Unknown responses are ambiguous too; Object errors are independent. */
++	return !host_rc && response_type == QSEOS_RESULT_SUCCESS;
++}
++
++static int handoff_probe_output_handle(const uint8_t *buf, size_t buf_size,
++		uint32_t target_handle, uint32_t op, uint32_t *handle)
++{
++	struct smcinvoke_msg_hdr hdr;
++	union smcinvoke_tz_args args[2];
++
++	*handle = SMCINVOKE_TZ_OBJ_NULL;
++	if (buf_size < sizeof(hdr) + sizeof(args))
++		return -EPROTO;
++	memcpy(&hdr, buf, sizeof(hdr));
++	memcpy(args, buf + sizeof(hdr), sizeof(args));
++	/* Keep a bounded remote OO even when the returned header is malformed. */
++	if (TZHANDLE_IS_REMOTE(args[1].handle))
++		*handle = args[1].handle;
++	if (hdr.tzhandle != target_handle || hdr.op != op ||
++		hdr.counts != HANDOFF_PROBE_COUNTS ||
++		!TZHANDLE_IS_REMOTE(args[1].handle) ||
++		args[1].handle == SMCINVOKE_TZ_ROOT_OBJ ||
++		args[1].handle == target_handle)
++		return -EPROTO;
++	return 0;
++}
++
++static void handoff_probe_skip_release(const struct smcinvoke_file_data *obj)
++{
++	struct smcinvoke_handoff_slot *slot = NULL;
++
++	if (obj && obj->handoff_role == HANDOFF_ROLE_CLIENTENV)
++		slot = &handoff_probe_slot;
++	else if (obj && obj->handoff_role == HANDOFF_ROLE_APPCLIENT)
++		slot = &handoff_open_slot;
++	else if (obj && obj->handoff_role == HANDOFF_ROLE_APP_OBJECT)
++		slot = &handoff_app_slot;
++	else if (obj && obj->handoff_role == HANDOFF_ROLE_KEYMASTER)
++		slot = &handoff_km_slot;
++
++	mutex_lock(&g_smcinvoke_lock);
++	/* Unpublished cleanup and unrelated objects do not change any record. */
++	if (slot && obj->context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ &&
++		obj->handoff_published && obj->handoff_cookie &&
++		obj->handoff_cookie == slot->output_cookie &&
++		obj->tzhandle == slot->retained_handle &&
++		obj == slot->output_context && READ_ONCE(slot->output_live)) {
++		WRITE_ONCE(slot->output_live, false);
++		WRITE_ONCE(slot->output_context, NULL);
++		slot->record->release_skipped++;
++	}
++	mutex_unlock(&g_smcinvoke_lock);
++	pr_warn("handoff probe: remote RELEASE suppressed; reference retained until target reset\n");
++}
+ 
+ struct smcinvoke_piggyback_msg {
+ 	uint32_t version;
+@@ -492,6 +1193,11 @@ static int smcinvoke_release_tz_object(struct qtee_shm *in_shm, struct qtee_shm
+ 	struct smcinvoke_msg_hdr hdr = {0};
+ 	struct smcinvoke_cmd_req req = {0};
+ 
++	if (handoff_probe_once) {
++		handoff_probe_skip_release(NULL);
++		return 0;
++	}
++
+ 	in_buf = in_shm->vaddr;
+ 	out_buf = out_shm->vaddr;
+ 	hdr.tzhandle = tzhandle;
+@@ -1039,6 +1745,9 @@ static int get_fd_for_obj(uint32_t obj_type, uint32_t obj, int32_t *fd)
+ 	struct file *f = NULL;
+ 	struct smcinvoke_file_data *cxt = NULL;
+ 
++	if (handoff_probe_once && obj_type != SMCINVOKE_OBJ_TYPE_TZ_OBJ)
++		return -EPERM;
++
+ 	cxt = kzalloc(sizeof(*cxt), GFP_KERNEL);
+ 	if (!cxt) {
+ 		ret = -ENOMEM;
+@@ -1691,6 +2400,141 @@ static void process_piggyback_cb_data(uint8_t *outbuf, size_t buf_len)
+ 	process_piggyback_data(piggyback_buf, piggyback_buf_size);
+ }
+ 
++/* Reserve the number and file without publishing either to the fd table. */
++static int handoff_probe_reserve_output(struct smcinvoke_handoff_slot *slot)
++{
++	struct smcinvoke_file_data *cxt;
++	struct file *file;
++	int fd;
++
++	cxt = kzalloc(sizeof(*cxt), GFP_KERNEL);
++	if (!cxt)
++		return -ENOMEM;
++	fd = get_unused_fd_flags(O_CLOEXEC);
++	if (fd < 0) {
++		kfree(cxt);
++		return fd;
++	}
++	cxt->context_type = SMCINVOKE_OBJ_TYPE_TZ_OBJ;
++	cxt->tzhandle = slot->retained_handle;
++	cxt->handoff_role = slot->output_role;
++	cxt->handoff_cookie = ++handoff_next_cookie;
++	file = anon_inode_getfile(SMCINVOKE_DEV, &g_smcinvoke_fops, cxt,
++			O_RDWR | O_CLOEXEC);
++	if (IS_ERR(file)) {
++		put_unused_fd(fd);
++		kfree(cxt);
++		return PTR_ERR(file);
++	}
++	slot->output_cookie = cxt->handoff_cookie;
++	WRITE_ONCE(slot->output_context, cxt);
++	slot->pending_file = file;
++	slot->pending_fd = fd;
++	slot->args[1].o.fd = fd;
++	return 0;
++}
++
++/* Called under handoff_probe_lock, without g_smcinvoke_lock held. */
++static void handoff_probe_complete_copyout(struct smcinvoke_handoff_slot *slot,
++		bool success)
++{
++	struct file *file = slot->pending_file;
++	struct smcinvoke_file_data *cxt;
++	int fd = slot->pending_fd;
++
++	if (!file)
++		return;
++	slot->pending_file = NULL;
++	slot->pending_fd = -1;
++	if (success) {
++		/* All readiness state precedes publication; fd_install consumes file. */
++		cxt = file->private_data;
++		slot->copyout_ok = true;
++		cxt->handoff_published = true;
++		WRITE_ONCE(slot->output_live, true);
++		fd_install(fd, file);
++	} else {
++		/* A copied number from a failed ioctl never names this file. */
++		WRITE_ONCE(slot->output_context, NULL);
++		slot->args[1].o.fd = UHANDLE_NULL;
++		put_unused_fd(fd);
++		fput(file);
++	}
++}
++
++/* Called under g_smcinvoke_lock, immediately after the one handler call. */
++static int handoff_probe_finish(struct smcinvoke_handoff_slot *slot,
++		const uint8_t *in_buf, size_t in_buf_len, int host_rc,
++		u64 response_type, unsigned int data, bool *tz_acked)
++{
++	struct {
++		struct smcinvoke_msg_hdr hdr;
++		union smcinvoke_tz_args args[2];
++	} snapshot;
++	struct smcinvoke_handoff_record *record = slot->record;
++	int ret = 0;
++
++	record->host_rc = host_rc;
++	record->object_result = slot->req.result;
++	record->raw_response = response_type;
++	record->data = data;
++	if (!handoff_probe_response_complete(host_rc, response_type)) {
++		slot->quarantined = true;
++		record->quarantined = 1;
++		record->retained_shm = 2;
++		record->stage = HANDOFF_PROBE_QUARANTINED;
++		pr_warn("handoff probe: ambiguous dispatch; BOTH qtee_shm allocations and module reference retained until target reset\n");
++		return host_rc ? host_rc :
++			(is_inbound_req(response_type) ? -EAGAIN : -EPROTO);
++	}
++
++	/* A completed Object denial is still a completed transport response. */
++	if (!slot->req.result && slot == &handoff_version_slot) {
++		if (!slot->response_snapshot || in_buf_len < HANDOFF_VERSION_WIRE_SIZE) {
++			ret = -EPROTO;
++		} else {
++			/*
++			 * Fixed original-allocation bound defeats descriptor/BO TOCTOU.
++			 * Malformed replies may be snapshotted, never decoded/copied out.
++			 * No response reads on host/raw/Object failure, no second secure call.
++			 */
++			memcpy(slot->response_snapshot, in_buf, HANDOFF_VERSION_WIRE_SIZE);
++			ret = handoff_version_validate(slot->response_snapshot,
++					HANDOFF_VERSION_WIRE_SIZE, in_buf_len, slot->target_handle,
++					host_rc, response_type, slot->req.result, &handoff_version);
++			if (!ret)
++				slot->args[1].b.size = handoff_version.response_size;
++		}
++	} else if (!slot->req.result) {
++		if (in_buf_len < sizeof(snapshot)) {
++			ret = -EPROTO;
++		} else {
++			/* Read only this bounded OO; Object errors leave it undefined. */
++			memcpy(&snapshot, in_buf, sizeof(snapshot));
++			ret = handoff_probe_output_handle((const uint8_t *)&snapshot,
++					sizeof(snapshot), slot->target_handle, slot->req.op,
++					&slot->retained_handle);
++			if (slot->retained_handle) {
++				record->retained_objects = 1;
++				pr_warn("handoff probe: remote OO reference retained until target reset, including after local close or copyout failure\n");
++			}
++			/* Keep the remote OO, but never publish an alias of an earlier object. */
++			if (!ret && (slot == &handoff_app_slot || slot == &handoff_km_slot) &&
++				(slot->retained_handle == handoff_probe_slot.retained_handle ||
++				 slot->retained_handle == handoff_open_slot.retained_handle))
++				ret = -EPROTO;
++			if (!ret && slot == &handoff_km_slot &&
++				slot->retained_handle == handoff_app_slot.retained_handle)
++				ret = -EPROTO;
++			if (!ret)
++				ret = handoff_probe_reserve_output(slot);
++		}
++	}
++	*tz_acked = true;
++	record->stage = HANDOFF_PROBE_COMPLETED;
++	return ret;
++}
++
+ static int prepare_send_scm_msg(const uint8_t *in_buf, phys_addr_t in_paddr,
+ 		size_t in_buf_len,
+ 		uint8_t *out_buf, phys_addr_t out_paddr,
+@@ -1705,12 +2549,69 @@ static int prepare_send_scm_msg(const uint8_t *in_buf, phys_addr_t in_paddr,
+ 	u64 response_type;
+ 	unsigned int data;
+ 	struct file *arr_filp[SMCI_OBJECT_COUNTS_MAX_OO] = {NULL};
++	struct smcinvoke_handoff_slot *slot = NULL;
+ 
+ 	*tz_acked = false;
+ 	/* buf size should be page aligned */
+ 	if ((in_buf_len % PAGE_SIZE) != 0 || (out_buf_len % PAGE_SIZE) != 0)
+ 		return -EINVAL;
+ 
++	if (handoff_probe_once) {
++		/* Only an admitted userspace slot can pass this last SCM barrier. */
++		if (req == &handoff_probe_slot.req) {
++			slot = &handoff_probe_slot;
++			if (slot->target_handle != SMCINVOKE_TZ_ROOT_OBJ ||
++				slot->input_cookie || req->op != SMCI_CLIENTENV_OP_REGISTERLEGACY)
++				return -EPERM;
++		} else if (req == &handoff_open_slot.req) {
++			slot = &handoff_open_slot;
++			if (!handoff_probe_clientenv_ready() ||
++				!slot->input_cookie ||
++				slot->input_cookie != handoff_probe_slot.output_cookie ||
++				slot->target_handle != handoff_probe_slot.retained_handle ||
++				req->op != SMCI_CLIENTENV_OP_OPEN)
++				return -EPERM;
++		} else if (req == &handoff_app_slot.req) {
++			slot = &handoff_app_slot;
++			if (!handoff_app_request_shape(slot->input_context,
++					SMCINVOKE_IOCTL_INVOKE_REQ, req) ||
++				!slot->input_cookie ||
++				slot->input_cookie != handoff_open_slot.output_cookie ||
++				slot->target_handle != handoff_open_slot.retained_handle)
++				return -EPERM;
++		} else if (req == &handoff_km_slot.req) {
++			slot = &handoff_km_slot;
++			if (!handoff_km_request_shape(slot->input_context,
++					SMCINVOKE_IOCTL_INVOKE_REQ, req) ||
++				!slot->input_cookie || slot->input_cookie != handoff_app_slot.output_cookie ||
++				slot->target_handle != handoff_app_slot.retained_handle)
++				return -EPERM;
++		} else if (req == &handoff_version_slot.req) {
++			slot = &handoff_version_slot;
++			if (!handoff_version_request_shape(slot->input_context,
++					SMCINVOKE_IOCTL_INVOKE_REQ, req) || !slot->response_snapshot ||
++				!slot->input_cookie || slot->input_cookie != handoff_km_slot.output_cookie ||
++				slot->target_handle != handoff_km_slot.retained_handle)
++				return -EPERM;
++		}
++		if (!slot || !slot->admitted || slot->dispatched ||
++			retry || context_type != SMCINVOKE_OBJ_TYPE_TZ_OBJ ||
++			req->counts != (slot == &handoff_version_slot ?
++				HANDOFF_VERSION_COUNTS : HANDOFF_PROBE_COUNTS) ||
++			req->argsize != sizeof(union smcinvoke_arg) || args_buf != slot->args ||
++			in_shm != &slot->in_shm || out_shm != &slot->out_shm ||
++			in_buf != in_shm->vaddr || out_buf != out_shm->vaddr ||
++			in_paddr != in_shm->paddr || out_paddr != out_shm->paddr ||
++			in_buf_len != in_shm->size || out_buf_len != out_shm->size)
++			return -EPERM;
++		if (!try_module_get(THIS_MODULE))
++			return -ENODEV;
++		slot->module_held = true;
++		response_type = U64_MAX;
++		data = UINT_MAX;
++		req->result = -EINPROGRESS;
++	}
++
+ 	cmd = invoke_cmd;
+ 	/*
+ 	 * purpose of lock here is to ensure that any CB obj that may be going
+@@ -1725,10 +2626,36 @@ static int prepare_send_scm_msg(const uint8_t *in_buf, phys_addr_t in_paddr,
+ 		mutex_lock(&g_smcinvoke_lock);
+ 
+ 		do {
++			if (handoff_probe_once) {
++				/* Serialize all earlier final closes with slots three through five. */
++				if ((slot == &handoff_app_slot &&
++					 !handoff_open_appclient_file(slot->input_context)) ||
++					(slot == &handoff_km_slot &&
++					 !handoff_app_object_file(slot->input_context)) ||
++					(slot == &handoff_version_slot &&
++					 !handoff_km_object_file(slot->input_context))) {
++					slot->module_held = false;
++					module_put(THIS_MODULE);
++					mutex_unlock(&g_smcinvoke_lock);
++					return -EPERM;
++				}
++				slot->dispatched = true;
++				/* Counts handler entries, not firmware interrupt/resume SMCs. */
++				slot->record->attempted = 1;
++				slot->record->stage = HANDOFF_PROBE_DISPATCHED;
++				pr_warn("handoff probe: one handler dispatch; module reference retained until target reset\n");
++			}
+ 			ret = invoke_cmd_handler(cmd, in_paddr, in_buf_len, out_buf,
+ 					out_paddr, out_buf_len, &req->result,
+ 					&response_type, &data, in_shm, out_shm);
+ 
++			if (handoff_probe_once) {
++				ret = handoff_probe_finish(slot, in_buf, in_buf_len, ret,
++						response_type, data, tz_acked);
++				mutex_unlock(&g_smcinvoke_lock);
++				return ret;
++			}
++
+ 			if (ret == -EBUSY) {
+ 				pr_err("Secure side is busy,will retry after 30 ms, retry_count = %d\n",
+ 						retry_count);
+@@ -2337,6 +3264,229 @@ out:
+ 	return ret;
+ }
+ 
++static long process_handoff_probe_req(struct file *filp, unsigned int cmd,
++		unsigned long arg)
++{
++	struct smcinvoke_cmd_req req;
++	union smcinvoke_arg args[2];
++	struct smcinvoke_file_data *obj = filp->private_data;
++	struct smcinvoke_handoff_slot *slot;
++	struct qtee_shm *in_shm, *out_shm;
++	const struct cred *cred = current_cred();
++	uint32_t real_uid = __kuid_val(cred->uid);
++	uint32_t effective_uid = __kuid_val(cred->euid);
++	uint8_t cbor[HANDOFF_PROBE_CBOR_MAX_SIZE];
++	uint8_t app_name[HANDOFF_APP_NAME_SIZE];
++	size_t cbor_len = 0;
++	__le32 open_uid = 0, km_uid = 0, version_command = 0;
++	bool tz_acked = false;
++	int ret = -EPERM;
++
++	/* Use actual kernel UIDs, never a namespace-remapped or supplied UID. */
++	if (real_uid || effective_uid)
++		return -EPERM;
++	/* Kernel clients are rejected before reading their request as userspace. */
++	if (!obj || obj->context_type != SMCINVOKE_OBJ_TYPE_TZ_OBJ ||
++		cmd != SMCINVOKE_IOCTL_INVOKE_REQ)
++		return -EPERM;
++
++	mutex_lock(&handoff_probe_lock);
++	/* File identity and one-shot eligibility precede every request usercopy. */
++	if (obj->tzhandle == SMCINVOKE_TZ_ROOT_OBJ &&
++		obj->handoff_role == HANDOFF_ROLE_NONE && !obj->handoff_cookie &&
++		!obj->handoff_published)
++		slot = &handoff_probe_slot;
++	else if (handoff_probe_clientenv_file(obj))
++		slot = &handoff_open_slot;
++	else if (handoff_open_appclient_file(obj))
++		slot = &handoff_app_slot;
++	else if (handoff_app_object_file(obj))
++		slot = &handoff_km_slot;
++	else if (handoff_km_object_file(obj))
++		slot = &handoff_version_slot;
++	else
++		goto unlock;
++	if (slot->admitted) {
++		ret = -EALREADY;
++		goto unlock;
++	}
++	if (copy_from_user(&req, (void __user *)arg, sizeof(req))) {
++		ret = -EFAULT;
++		goto unlock;
++	}
++	if ((slot == &handoff_probe_slot &&
++		!handoff_probe_request_shape(obj, cmd, &req)) ||
++		(slot == &handoff_open_slot &&
++		!handoff_open_request_shape(obj, cmd, &req)) ||
++		(slot == &handoff_app_slot &&
++		!handoff_app_request_shape(obj, cmd, &req)) ||
++		(slot == &handoff_km_slot &&
++		!handoff_km_request_shape(obj, cmd, &req)) ||
++		(slot == &handoff_version_slot &&
++		!handoff_version_request_shape(obj, cmd, &req)))
++		goto unlock;
++	if (copy_from_user(args, u64_to_user_ptr(req.args), sizeof(args))) {
++		ret = -EFAULT;
++		goto unlock;
++	}
++
++	/* Each BI is read once; admission and encoding use only the copied value. */
++	if (slot == &handoff_probe_slot) {
++		if (args[0].b.size < HANDOFF_PROBE_CBOR_MIN_SIZE ||
++			args[0].b.size > HANDOFF_PROBE_CBOR_MAX_SIZE)
++			goto unlock;
++		cbor_len = args[0].b.size;
++		if (copy_from_user(cbor, u64_to_user_ptr(args[0].b.addr), cbor_len)) {
++			ret = -EFAULT;
++			goto unlock;
++		}
++		if (!handoff_probe_args_valid(args, cbor, cbor_len, real_uid, effective_uid))
++			goto unlock;
++	} else if (slot == &handoff_open_slot) {
++		if (args[0].b.size != sizeof(open_uid))
++			goto unlock;
++		if (copy_from_user(&open_uid, u64_to_user_ptr(args[0].b.addr),
++				sizeof(open_uid))) {
++			ret = -EFAULT;
++			goto unlock;
++		}
++		if (!handoff_open_args_valid(args, open_uid, real_uid, effective_uid))
++			goto unlock;
++	} else if (slot == &handoff_app_slot) {
++		if (args[0].b.size != sizeof(app_name))
++			goto unlock;
++		if (copy_from_user(app_name, u64_to_user_ptr(args[0].b.addr),
++				sizeof(app_name))) {
++			ret = -EFAULT;
++			goto unlock;
++		}
++		if (!handoff_app_args_valid(args, app_name, sizeof(app_name),
++				real_uid, effective_uid))
++			goto unlock;
++	} else if (slot == &handoff_km_slot) {
++		if (args[0].b.size != sizeof(km_uid))
++			goto unlock;
++		if (copy_from_user(&km_uid, u64_to_user_ptr(args[0].b.addr), sizeof(km_uid))) {
++			ret = -EFAULT;
++			goto unlock;
++		}
++		if (!handoff_km_args_valid(args, km_uid, real_uid, effective_uid))
++			goto unlock;
++	} else {
++		if (args[0].b.size != sizeof(version_command) ||
++			args[1].b.size != HANDOFF_VERSION_CAPACITY)
++			goto unlock;
++		if (copy_from_user(&version_command, u64_to_user_ptr(args[0].b.addr),
++				sizeof(version_command))) {
++			ret = -EFAULT;
++			goto unlock;
++		}
++		if (!handoff_version_args_valid(args, version_command, real_uid, effective_uid))
++			goto unlock;
++	}
++
++	/* Latch after copied-argument validation, before any fallible preparation. */
++	slot->admitted = true;
++	slot->record->stage = HANDOFF_PROBE_ADMITTED;
++	slot->target_handle = obj->tzhandle;
++	slot->input_cookie = obj->handoff_cookie;
++	slot->input_context = obj;
++	slot->req = req;
++	slot->req.result = -EINPROGRESS;
++	memcpy(slot->args, args, sizeof(args));
++	if (slot != &handoff_version_slot) {
++		/* OO is output only; never carry caller-supplied callback metadata. */
++		memset(&slot->args[1], 0, sizeof(args[1]));
++		slot->args[1].o.fd = UHANDLE_NULL;
++	}
++	in_shm = &slot->in_shm;
++	out_shm = &slot->out_shm;
++
++	ret = qtee_shmbridge_allocate_shm(compute_in_msg_size(&req, args), in_shm);
++	if (ret) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	ret = qtee_shmbridge_allocate_shm(PAGE_ALIGN(SMCINVOKE_TZ_MIN_BUF_SIZE), out_shm);
++	if (ret) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	memset(in_shm->vaddr, 0, in_shm->size);
++	memset(out_shm->vaddr, 0, out_shm->size);
++	if (slot == &handoff_version_slot) {
++		/* Allocate before dispatch so a completed response can always be snapshotted. */
++		slot->response_snapshot = kmalloc(HANDOFF_VERSION_WIRE_SIZE, GFP_KERNEL);
++		if (!slot->response_snapshot) {
++			ret = -ENOMEM;
++			goto out;
++		}
++	}
++	/* Encode the validated copy; never fetch BI from userspace a second time. */
++	if (slot == &handoff_probe_slot)
++		ret = handoff_probe_encode(in_shm->vaddr, in_shm->size, cbor, cbor_len);
++	else if (slot == &handoff_open_slot)
++		ret = handoff_open_encode(in_shm->vaddr, in_shm->size,
++				slot->target_handle, open_uid);
++	else if (slot == &handoff_app_slot)
++		ret = handoff_app_encode(in_shm->vaddr, in_shm->size,
++				slot->target_handle, app_name, sizeof(app_name));
++	else if (slot == &handoff_km_slot)
++		ret = handoff_km_encode(in_shm->vaddr, in_shm->size,
++				slot->target_handle, km_uid);
++	else
++		ret = handoff_version_encode(in_shm->vaddr, in_shm->size,
++				slot->target_handle, version_command);
++	if (ret)
++		goto out;
++	ret = prepare_send_scm_msg(in_shm->vaddr, in_shm->paddr, in_shm->size,
++			out_shm->vaddr, out_shm->paddr, out_shm->size,
++			&slot->req, slot->args, &tz_acked,
++			SMCINVOKE_OBJ_TYPE_TZ_OBJ, in_shm, out_shm, false);
++	if (!tz_acked)
++		goto out;
++
++	if (slot == &handoff_version_slot) {
++		if (!ret && !slot->req.result) {
++			/* The original copied BO address/validated length, never SHM descriptors. */
++			if (copy_to_user(u64_to_user_ptr(args[1].b.addr),
++					slot->response_snapshot + HANDOFF_VERSION_BO_OFFSET,
++					handoff_version.response_size))
++				ret = -EFAULT;
++			if (copy_to_user(u64_to_user_ptr(req.args), slot->args, sizeof(slot->args)))
++				ret = -EFAULT;
++		}
++	} else if (!slot->req.result &&
++		copy_to_user(u64_to_user_ptr(req.args), slot->args, sizeof(slot->args))) {
++		ret = -EFAULT;
++	}
++	if (copy_to_user((void __user *)arg, &slot->req, sizeof(slot->req)))
++		ret = -EFAULT;
++	/* Deliberately no piggyback processing, including on completed responses. */
++out:
++	if (!slot->dispatched)
++		slot->record->stage = HANDOFF_PROBE_PREDISPATCH_FAILED;
++	slot->record->ioctl_rc = ret;
++	/* Neither a failed args copy nor a failed request copy may install an FD. */
++	handoff_probe_complete_copyout(slot, !ret && tz_acked && !slot->req.result);
++	if (slot == &handoff_version_slot) {
++		/* Metadata valid describes the reply, independently of delivery/EFAULT. */
++		slot->copyout_ok = !ret && tz_acked && !slot->req.result;
++		kfree(slot->response_snapshot);
++		slot->response_snapshot = NULL;
++	}
++	slot->input_context = NULL;
++	if (!slot->quarantined) {
++		qtee_shmbridge_free_shm(in_shm);
++		qtee_shmbridge_free_shm(out_shm);
++		memset(in_shm, 0, sizeof(*in_shm));
++		memset(out_shm, 0, sizeof(*out_shm));
++	}
++unlock:
++	mutex_unlock(&handoff_probe_lock);
++	return ret;
++}
++
+ static long process_invoke_req(struct file *filp, unsigned int cmd,
+ 		unsigned long arg)
+ {
+@@ -2359,7 +3509,11 @@ static long process_invoke_req(struct file *filp, unsigned int cmd,
+ 	 */
+ 	int32_t tzhandles_to_release[SMCI_OBJECT_COUNTS_MAX_OO] = {0};
+ 	bool tz_acked = false;
+-	uint32_t context_type = tzobj->context_type;
++	uint32_t context_type;
++
++	if (handoff_probe_once)
++		return process_handoff_probe_req(filp, cmd, arg);
++	context_type = tzobj->context_type;
+ 
+ 	if (context_type == SMCINVOKE_OBJ_TYPE_TZ_OBJ &&
+ 			_IOC_SIZE(cmd) != sizeof(req)) {
+@@ -2531,6 +3685,10 @@ static long smcinvoke_ioctl(struct file *filp, unsigned int cmd,
+ {
+ 	long ret = 0;
+ 
++	/* No servers, accept/ack paths, or other ioctls in this experiment. */
++	if (handoff_probe_once && cmd != SMCINVOKE_IOCTL_INVOKE_REQ)
++		return -EPERM;
++
+ 	switch (cmd) {
+ 	case SMCINVOKE_IOCTL_INVOKE_REQ:
+ 		ret = process_invoke_req(filp, cmd, arg);
+@@ -2557,6 +3715,8 @@ static long smcinvoke_ioctl(struct file *filp, unsigned int cmd,
+ 
+ int get_root_fd(int *root_fd)
+ {
++	if (handoff_probe_once)
++		return -EPERM;
+ 	if (!root_fd)
+ 		return -EINVAL;
+ 	else
+@@ -2570,6 +3730,8 @@ int process_invoke_request_from_kernel_client(int fd,
+ 	struct file *filp = NULL;
+ 	int ret = 0;
+ 
++	if (handoff_probe_once)
++		return -EPERM;
+ 	if (!req) {
+ 		pr_err("NULL req\n");
+ 		return -EINVAL;
+@@ -2744,6 +3906,10 @@ int smcinvoke_release_filp(struct file *filp)
+ 			pr_err("tzhandle not valid in object release\n");
+ 		goto out;
+ 	}
++	if (handoff_probe_once) {
++		handoff_probe_skip_release(file_data);
++		goto out;
++	}
+ 
+ 	ret = qtee_shmbridge_allocate_shm(SMCINVOKE_TZ_MIN_BUF_SIZE, &in_shm);
+ 	if (ret) {
+diff --git a/drivers/soc/qcom/tmecom/tmecom.c b/drivers/soc/qcom/tmecom/tmecom.c
+index d4ed112..ec2e95a 100644
+--- a/drivers/soc/qcom/tmecom/tmecom.c
++++ b/drivers/soc/qcom/tmecom/tmecom.c
+@@ -16,6 +16,11 @@
+ #include <linux/mailbox/qmp.h>
+ #include <linux/uaccess.h>
+ #include <linux/mailbox_controller.h>
++#include <linux/jiffies.h>
++#include <linux/random.h>
++#include <linux/sched.h>
++#include <linux/spinlock.h>
++#include <linux/tmecom.h>
+ 
+ #include "tmecom.h"
+ 
+@@ -24,9 +29,21 @@ struct tmecom {
+ 	struct mbox_client cl;
+ 	struct mbox_chan *chan;
+ 	struct mutex lock;
+-	struct qmp_pkt pkt;
++	struct qmp_pkt pkt; /* Legacy TX/RX descriptor. */
++	struct qmp_pkt tx_pkt; /* R70: immutable from admission to completion. */
+ 	wait_queue_head_t waitq;
++	spinlock_t rx_lock;
+ 	void *txbuf;
++	void *rxbuf;
++	size_t rx_size;
++	size_t rx_capacity;
++	u32 next_txnid;
++	u32 active_txnid;
++	u64 rx_mismatches;
++	u64 rx_duplicates;
++	int rx_status;
++	bool active;
++	bool faulted;
+ 	bool rx_done;
+ };
+ 
+@@ -40,11 +57,45 @@ struct dentry *debugfs_file;
+ 
+ static struct tmecom *tmedev;
+ 
++/* Opt in only for the authorized R70 boot; never toggle a live transport. */
++static bool r70_fail_stop;
++module_param(r70_fail_stop, bool, 0444);
++MODULE_PARM_DESC(r70_fail_stop, "Retain unresolved TME requests until reboot");
++
++#define TMECOM_R70_RESPONSE_TIMEOUT_MS 2000
++
++bool tmecom_ready(void)
++{
++	struct tmecom *tdev = smp_load_acquire(&tmedev);
++
++	/* Transport availability only: this does not prove TPKEY readiness. */
++	return tdev && !READ_ONCE(tdev->faulted);
++}
++EXPORT_SYMBOL_GPL(tmecom_ready);
++
++/* Caller holds lock. No cancellation or remote drain contract is available. */
++static void __noreturn tmecom_fail_stop(struct tmecom *tdev, int error)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&tdev->rx_lock, flags);
++	WRITE_ONCE(tdev->faulted, true);
++	spin_unlock_irqrestore(&tdev->rx_lock, flags);
++	dev_err(tdev->dev, "R70 unresolved transport (%d); retaining until reboot\n",
++		error);
++	/* The external 540s deadman resets the boot; never release on a timer. */
++	for (;;)
++		schedule_timeout_uninterruptible(MAX_SCHEDULE_TIMEOUT);
++}
++
+ /**
+  * tmecom_msg_hdr - Request/Response message header between HLOS and TME.
+  *
+  * This header is proceeding any request specific parameters.
+- * The transaction id is used to match request with response.
++ * The transaction id is used to match request with response. R70 requires an
++ * exact echo of a fresh nonzero 32-bit txnid in this documented field. Actual
++ * firmware echo of NONZERO ids is unverified: incompatibility fails closed.
++ * No new CBOR encoding or other firmware protocol semantics are assumed.
+  *
+  * Note: glink/QMP layer provides the rx/tx data size, so user payload size
+  * is calculated by reducing the header size.
+@@ -87,81 +138,115 @@ static inline size_t tmecom_decode(struct tmecom *tdev, void *respbuf)
+ 
+ static bool tmecom_check_rx_done(struct tmecom *tdev)
+ {
+-	return  tdev->rx_done;
++	return smp_load_acquire(&tdev->rx_done);
+ }
+ 
+ int tmecom_process_request(const void *reqbuf, size_t reqsize, void *respbuf,
+ 		size_t *respsize)
+ {
+-	struct tmecom *tdev = tmedev;
+-	long time_left = 0;
+-	int ret = 0;
+-
+-	/*
+-	 * Check to handle if probe is not successful or not completed yet
+-	 */
+-	if (!tdev) {
+-		pr_err("%s: tmecom dev is NULL\n", __func__);
++	struct tmecom *tdev = smp_load_acquire(&tmedev);
++	struct tmecom_msg_hdr *hdr;
++	struct qmp_pkt *tx;
++	unsigned long flags;
++	unsigned int timeout_ms;
++	long time_left;
++	int ret;
++
++	/* Nothing has been submitted by this invocation before admission. */
++	if (!tdev)
+ 		return -ENODEV;
+-	}
+-
+-	if (!reqbuf || !reqsize || (reqsize > MBOX_MAX_MSG_LEN)) {
+-		dev_err(tdev->dev, "invalid reqbuf or reqsize\n");
++	if (!reqbuf || !reqsize ||
++	    reqsize > MBOX_MAX_MSG_LEN - TMECOM_TX_HDR_SIZE)
+ 		return -EINVAL;
+-	}
+-
+-	if (!respbuf || !respsize || (*respsize > MBOX_MAX_MSG_LEN)) {
+-		dev_err(tdev->dev, "invalid respbuf or respsize\n");
++	if (!respbuf || !respsize || !*respsize ||
++	    *respsize > MBOX_MAX_MSG_LEN)
+ 		return -EINVAL;
+-	}
+ 
+ 	mutex_lock(&tdev->lock);
+-
+-	tdev->rx_done = false;
+-	tdev->pkt.size = tmecom_encode(tdev, reqbuf, reqsize);
+-	/*
+-	 * Controller expects a 4 byte aligned buffer
+-	 */
+-	tdev->pkt.size = (tdev->pkt.size + 0x3) & ~0x3;
+-	tdev->pkt.data = tdev->txbuf;
+-
+-	pr_debug("tmecom encoded request size = %u\n", tdev->pkt.size);
+-	print_hex_dump_bytes("tmecom sending bytes : ",
+-			DUMP_PREFIX_ADDRESS, tdev->pkt.data, tdev->pkt.size);
+-
+-	if (mbox_send_message(tdev->chan, &tdev->pkt) < 0) {
+-		dev_err(tdev->dev, "failed to send qmp message\n");
+-		ret = -EAGAIN;
+-		goto err_exit;
++	if (r70_fail_stop) {
++		if (READ_ONCE(tdev->faulted))
++			tmecom_fail_stop(tdev, -EIO);
++		/* Never wrap or reuse a transaction id in this boot. */
++		if (!tdev->next_txnid) {
++			mutex_unlock(&tdev->lock);
++			return -EOVERFLOW;
++		}
+ 	}
+ 
+-	time_left = wait_event_interruptible_timeout(tdev->waitq,
+-			tmecom_check_rx_done(tdev), tdev->cl.tx_tout);
++	/* Zero the unused header and alignment padding, without logging payload. */
++	memset(tdev->txbuf, 0, MBOX_MAX_MSG_LEN);
++	tx = r70_fail_stop ? &tdev->tx_pkt : &tdev->pkt;
++	tx->size = ALIGN(tmecom_encode(tdev, reqbuf, reqsize), 4);
++	tx->data = tdev->txbuf;
+ 
+-	if (!time_left) {
+-		dev_err(tdev->dev, "request timed out\n");
+-		ret = -ETIMEDOUT;
+-		goto err_exit;
++	spin_lock_irqsave(&tdev->rx_lock, flags);
++	tdev->rx_done = false;
++	tdev->rx_status = 0;
++	tdev->rx_size = 0;
++	tdev->rx_capacity = *respsize;
++	if (r70_fail_stop) {
++		hdr = tdev->txbuf;
++		hdr->txnid = tdev->next_txnid++;
++		tdev->active_txnid = hdr->txnid;
+ 	}
++	tdev->active = true;
++	spin_unlock_irqrestore(&tdev->rx_lock, flags);
+ 
+-	dev_info(tdev->dev, "response received\n");
++	/* From this point every transport failure is potentially dispatched. */
++	ret = mbox_send_message(tdev->chan, tx);
++	if (ret < 0)
++		goto transport_error;
+ 
+-	pr_debug("tmecom received size = %u\n", tdev->pkt.size);
+-	print_hex_dump_bytes("tmecom received bytes : ",
+-			DUMP_PREFIX_ADDRESS, tdev->pkt.data, tdev->pkt.size);
+-
+-	if (tdev->pkt.size <= TMECOM_RX_HDR_SIZE) {
+-		dev_err(tdev->dev, "invalid pkt.size received\n");
+-		ret = -EPROTO;
+-		goto err_exit;
++	/* Keep the mailbox ACK at 500ms; allow R70 responses at least old 1.667s. */
++	timeout_ms = r70_fail_stop ? TMECOM_R70_RESPONSE_TIMEOUT_MS :
++				   tdev->cl.tx_tout;
++	time_left = wait_event_interruptible_timeout(tdev->waitq,
++			tmecom_check_rx_done(tdev), msecs_to_jiffies(timeout_ms));
++	if (time_left <= 0) {
++		ret = time_left < 0 ? (int)time_left : -ETIMEDOUT;
++		goto transport_error;
+ 	}
+ 
+-	*respsize = tmecom_decode(tdev, respbuf);
+-
+-	tdev->rx_done = false;
++	if (r70_fail_stop) {
++		ret = tdev->rx_status;
++		if (ret)
++			goto transport_error;
++		/* Owned storage is immutable after the release-published completion. */
++		if (tdev->rx_size <= TMECOM_RX_HDR_SIZE ||
++		    tdev->rx_size > MBOX_MAX_MSG_LEN) {
++			ret = -EPROTO;
++			goto transport_error;
++		}
++		if (tdev->rx_size - TMECOM_RX_HDR_SIZE > *respsize) {
++			ret = -EMSGSIZE;
++			goto transport_error;
++		}
++		memcpy(respbuf, tdev->rxbuf + TMECOM_RX_HDR_SIZE,
++		       tdev->rx_size - TMECOM_RX_HDR_SIZE);
++		*respsize = tdev->rx_size - TMECOM_RX_HDR_SIZE;
++	} else {
++		if (!tdev->pkt.data || tdev->pkt.size <= TMECOM_RX_HDR_SIZE ||
++		    tdev->pkt.size > MBOX_MAX_MSG_LEN) {
++			ret = -EPROTO;
++			goto transport_error;
++		}
++		if (tdev->pkt.size - TMECOM_RX_HDR_SIZE > *respsize) {
++			ret = -EMSGSIZE;
++			goto transport_error;
++		}
++		*respsize = tmecom_decode(tdev, respbuf);
++	}
+ 	ret = 0;
+-
+-err_exit:
++	goto complete;
++
++transport_error:
++	if (r70_fail_stop)
++		tmecom_fail_stop(tdev, ret);
++complete:
++	spin_lock_irqsave(&tdev->rx_lock, flags);
++	tdev->active = false;
++	tdev->rx_done = false;
++	spin_unlock_irqrestore(&tdev->rx_lock, flags);
+ 	mutex_unlock(&tdev->lock);
+ 	return ret;
+ }
+@@ -190,9 +275,6 @@ static ssize_t tmecom_debugfs_write(struct file *file,
+ 
+ 	tmecom_process_request(dpkt, len, dpkt, &rxlen);
+ 
+-	print_hex_dump_bytes("tmecom decoded bytes : ",
+-			DUMP_PREFIX_ADDRESS, dpkt, rxlen);
+-
+ 	pr_debug("calling TME_HWKM_CMD_BROADCAST_TP_KEY api\n");
+ 	ret = tme_hwkm_master_broadcast_transportkey(err_info);
+ 
+@@ -211,25 +293,60 @@ static const struct file_operations tmecom_debugfs_ops = {
+ static void tmecom_receive_message(struct mbox_client *client, void *message)
+ {
+ 	struct tmecom *tdev = dev_get_drvdata(client->dev);
+-	struct qmp_pkt *pkt = NULL;
++	struct qmp_pkt *pkt = message;
++	struct tmecom_msg_hdr hdr;
++	unsigned long flags;
++	bool wake = false;
+ 
+-	pr_debug("%s entered\n", __func__);
+-
+-	if (!message) {
+-		dev_err(tdev->dev, "spurious message received\n");
+-		goto tmecom_receive_end;
++	if (!tdev)
++		return;
++	spin_lock_irqsave(&tdev->rx_lock, flags);
++	/* Also ignores callbacks during channel acquisition, before publication. */
++	if (!tdev->active || tdev->faulted)
++		goto unlock;
++	if (tdev->rx_done) {
++		tdev->rx_duplicates++;
++		goto unlock;
++	}
++	if (!r70_fail_stop) {
++		if (!pkt)
++			goto unlock;
++		tdev->pkt = *pkt;
++		goto publish;
+ 	}
+ 
+-	if (tdev->rx_done) {
+-		dev_err(tdev->dev, "tmecom response pending\n");
+-		goto tmecom_receive_end;
++	if (!pkt || !pkt->data || pkt->size < TMECOM_TX_HDR_SIZE) {
++		tdev->rx_status = -EPROTO;
++		goto malformed;
+ 	}
+-	pkt = (struct qmp_pkt *)message;
+-	tdev->pkt.size = pkt->size;
+-	tdev->pkt.data = pkt->data;
+-	tdev->rx_done = true;
+-tmecom_receive_end:
+-	wake_up_interruptible(&tdev->waitq);
++	/* memcpy permits a provider buffer with no native header alignment. */
++	memcpy(&hdr, pkt->data, sizeof(hdr));
++	if (hdr.txnid != tdev->active_txnid) {
++		tdev->rx_mismatches++;
++		goto unlock;
++	}
++	if (pkt->size <= TMECOM_RX_HDR_SIZE || pkt->size > MBOX_MAX_MSG_LEN) {
++		tdev->rx_status = -EPROTO;
++		goto malformed;
++	}
++	if (pkt->size - TMECOM_RX_HDR_SIZE > tdev->rx_capacity) {
++		tdev->rx_status = -EMSGSIZE;
++		goto malformed;
++	}
++
++	/* Never borrow provider RX memory or modify the submitted TX descriptor. */
++	memcpy(tdev->rxbuf, pkt->data, pkt->size);
++	tdev->rx_size = pkt->size;
++	goto publish;
++malformed:
++	WRITE_ONCE(tdev->faulted, true);
++publish:
++	smp_store_release(&tdev->rx_done, true);
++	wake = true;
++unlock:
++	spin_unlock_irqrestore(&tdev->rx_lock, flags);
++	if (wake)
++		wake_up_interruptible(&tdev->waitq);
+ }
+ 
+ static int tmecom_probe(struct platform_device *pdev)
+@@ -237,11 +354,29 @@ static int tmecom_probe(struct platform_device *pdev)
+ 	struct tmecom *tdev;
+ 	const char *label;
+ 	char name[32];
++	int ret;
+ 
+ 	tdev = devm_kzalloc(&pdev->dev, sizeof(*tdev), GFP_KERNEL);
+ 	if (!tdev)
+ 		return -ENOMEM;
+ 
++	/* Channel startup may invoke rx_callback synchronously. */
++	tdev->dev = &pdev->dev;
++	mutex_init(&tdev->lock);
++	spin_lock_init(&tdev->rx_lock);
++	init_waitqueue_head(&tdev->waitq);
++	tdev->txbuf = devm_kzalloc(&pdev->dev, MBOX_MAX_MSG_LEN, GFP_KERNEL);
++	tdev->rxbuf = devm_kzalloc(&pdev->dev, MBOX_MAX_MSG_LEN, GFP_KERNEL);
++	if (!tdev->txbuf || !tdev->rxbuf)
++		return -ENOMEM;
++	if (r70_fail_stop) {
++		/* Random starting point, then strictly increasing without wrap/reuse. */
++		tdev->next_txnid = get_random_u32();
++		if (!tdev->next_txnid)
++			tdev->next_txnid = 1;
++	}
++	dev_set_drvdata(&pdev->dev, tdev);
++
+ 	tdev->cl.dev = &pdev->dev;
+ 	tdev->cl.tx_block = true;
+ 	tdev->cl.tx_tout = 500;
+@@ -249,62 +384,69 @@ static int tmecom_probe(struct platform_device *pdev)
+ 	tdev->cl.rx_callback = tmecom_receive_message;
+ 
+ 	label = of_get_property(pdev->dev.of_node, "mbox-names", NULL);
+-	if (!label)
+-		return -EINVAL;
+-	snprintf(name, 32, "%s_send_message", label);
++	if (!label) {
++		ret = -EINVAL;
++		goto clear_drvdata;
++	}
++	snprintf(name, sizeof(name), "%s_send_message", label);
+ 
+ 	tdev->chan = mbox_request_channel(&tdev->cl, 0);
+ 	if (IS_ERR(tdev->chan)) {
+ 		dev_err(&pdev->dev, "failed to get mbox channel\n");
+-		return PTR_ERR(tdev->chan);
++		ret = PTR_ERR(tdev->chan);
++		goto clear_drvdata;
+ 	}
+ 
+-	mutex_init(&tdev->lock);
+-
+-	if (tdev->chan) {
+-		tdev->txbuf =
+-			devm_kzalloc(&pdev->dev, MBOX_MAX_MSG_LEN, GFP_KERNEL);
+-		if (!tdev->txbuf) {
+-			dev_err(&pdev->dev, "message buffer alloc faile\n");
+-			return -ENOMEM;
++	if (r70_fail_stop) {
++		/*
++		 * Intentional boot-lifetime pins: no runtime module unload. Channel
++		 * acquisition also pins the mailbox provider module. remove must not
++		 * return in R70, since a device reference alone does not pin devres.
++		 */
++		if (!try_module_get(THIS_MODULE)) {
++			ret = -ENODEV;
++			goto free_channel;
+ 		}
++		get_device(&pdev->dev);
+ 	}
+ 
+-	init_waitqueue_head(&tdev->waitq);
+-
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+-	debugfs_file = debugfs_create_file(name, 0220, NULL, tdev,
+-			&tmecom_debugfs_ops);
+-	if (!debugfs_file)
+-		goto err;
++	/* No diagnostic requests in the authorized R70 boot. */
++	if (!r70_fail_stop)
++		debugfs_file = debugfs_create_file(name, 0220, NULL, tdev,
++						 &tmecom_debugfs_ops);
+ #endif /* CONFIG_DEBUG_FS */
+ 
+-	tdev->rx_done = false;
+-	tdev->dev = &pdev->dev;
+-	dev_set_drvdata(&pdev->dev, tdev);
+-
+-	tmedev = tdev;
+-
+-	dev_info(&pdev->dev, "tmecom probe success\n");
++	smp_store_release(&tmedev, tdev);
++	dev_info(&pdev->dev, "tmecom probe success (R70 fail-stop=%d)\n",
++		 r70_fail_stop);
+ 	return 0;
+-#if IS_ENABLED(CONFIG_DEBUG_FS)
+-err:
+-#endif /* CONFIG_DEBUG_FS */
++
++free_channel:
+ 	mbox_free_channel(tdev->chan);
+-	return -ENOMEM;
++clear_drvdata:
++	dev_set_drvdata(&pdev->dev, NULL);
++	return ret;
+ }
+ 
+ static int tmecom_remove(struct platform_device *pdev)
+ {
+ 	struct tmecom *tdev = platform_get_drvdata(pdev);
+ 
++	if (r70_fail_stop) {
++		/* Also blocks programmatic unbind/devres teardown, not only rmmod. */
++		WRITE_ONCE(tdev->faulted, true);
++		mutex_lock(&tdev->lock);
++		tmecom_fail_stop(tdev, -ESHUTDOWN);
++	}
++	smp_store_release(&tmedev, NULL);
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+ 	debugfs_remove(debugfs_file);
+ #endif /* CONFIG_DEBUG_FS */
+ 
+ 	if (tdev->chan)
+ 		mbox_free_channel(tdev->chan);
+-
++	dev_set_drvdata(&pdev->dev, NULL);
+ 	dev_info(&pdev->dev, "tmecom remove success\n");
+ 	return 0;
+ }
+diff --git a/include/linux/tmecom.h b/include/linux/tmecom.h
+new file mode 100644
+index 0000000..5e2c559
+--- /dev/null
++++ b/include/linux/tmecom.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_TMECOM_H
++#define _LINUX_TMECOM_H
++
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++/* Bound, unfaulted transport only; not firmware or TPKEY readiness. */
++#if IS_REACHABLE(CONFIG_MSM_TMECOM_QMP)
++bool tmecom_ready(void);
++#else
++static inline bool tmecom_ready(void)
++{
++	return false;
++}
++#endif
++
++#endif /* _LINUX_TMECOM_H */

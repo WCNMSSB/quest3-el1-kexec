@@ -1,0 +1,1690 @@
+From 3d4bbd51a5c148da424297af7cc53571e3131e4c Mon Sep 17 00:00:00 2001
+From: Quest3 Handoff Port <port@localhost>
+Date: Sat, 19 Dec 2026 17:05:29 +0800
+Subject: [PATCH 7/8] quest3: display/GPU/EVA/video/Wi-Fi handoff adaptations
+ (port from R73)
+
+---
+ drivers/gpu/msm/Kconfig                       |  15 ++
+ drivers/gpu/msm/adreno_gen7_gmu.c             |  11 +-
+ drivers/gpu/msm/adreno_gen7_hwsched.c         |  46 ++++
+ drivers/gpu/msm/adreno_gen7_hwsched_hfi.c     |  11 +
+ drivers/gpu/msm/kgsl.c                        |   6 +
+ drivers/gpu/msm/kgsl_iommu.c                  | 252 ++++++++++++++++--
+ drivers/gpu/msm/kgsl_iommu.h                  |  12 +
+ drivers/net/wireless/cnss2/main.c             |  21 +-
+ techpack/display/msm/dsi/dsi_clk_manager.c    |   6 +
+ techpack/display/msm/dsi/dsi_display.c        |  16 ++
+ techpack/display/msm/dsi/dsi_drm.c            |   4 +
+ techpack/display/msm/dsi/dsi_panel.c          |   5 +
+ techpack/display/msm/msm_atomic.c             |  13 +
+ techpack/display/msm/msm_smmu.c               |   5 +-
+ techpack/display/msm/sde/sde_crtc.c           |   7 +
+ techpack/display/msm/sde/sde_encoder.c        |   5 +
+ techpack/display/msm/sde/sde_kms.c            | 123 ++++++++-
+ techpack/display/msm/sde/sde_plane.c          |   4 +
+ techpack/display/msm/sde_rsc.c                |  71 +++++
+ techpack/display/msm/sde_rsc_hw_v3.c          |   8 +
+ techpack/eva/msm/eva/cvp_fw_load.c            |  11 +
+ techpack/eva/msm/eva/cvp_hfi.c                |  15 +-
+ techpack/eva/msm/eva/msm_cvp_dsp.c            |   8 +
+ techpack/eva/msm/eva/msm_cvp_res_parse.c      |   5 +-
+ .../video/driver/vidc/src/msm_vidc_memory.c   |   2 +-
+ 25 files changed, 638 insertions(+), 44 deletions(-)
+
+diff --git a/drivers/gpu/msm/Kconfig b/drivers/gpu/msm/Kconfig
+index 5d37a2b..c192e60 100644
+--- a/drivers/gpu/msm/Kconfig
++++ b/drivers/gpu/msm/Kconfig
+@@ -12,6 +12,21 @@ config QCOM_KGSL
+ 	  on QTI targets. This includes power management, memory management,
+ 	  and scheduling for the Adreno GPUs.
+ 
++config QCOM_KGSL_GPU_VA48
++	bool "Experimental 48-bit GPU TTBR0 virtual addresses"
++	depends on ARM64 && 64BIT
++	depends on QCOM_KGSL
++	default n
++	help
++	  Extend only the non-secure GPU TTBR0 page tables past 39 bits,
++	  after checking the powered SMMU IDR2 register for 48-bit support
++	  and 4K translation granule support. The CPU address space, TTBR1
++	  mappings, secure contexts and compat (32-bit) mappings keep their
++	  existing layout.
++
++	  This is experimental. A matching reconstructed KGSL module and
++	  on-device validation are both required. If unsure, say N.
++
+ config DEVFREQ_GOV_QCOM_ADRENO_TZ
+ 	tristate "Qualcomm Technologies, Inc. GPU frequency governor"
+ 	depends on PM_DEVFREQ && QCOM_KGSL
+diff --git a/drivers/gpu/msm/adreno_gen7_gmu.c b/drivers/gpu/msm/adreno_gen7_gmu.c
+index 052af02..135522f 100644
+--- a/drivers/gpu/msm/adreno_gen7_gmu.c
++++ b/drivers/gpu/msm/adreno_gen7_gmu.c
+@@ -649,8 +649,17 @@ static int gen7_complete_rpmh_votes(struct gen7_gmu_device *gmu,
+ 					BIT(0), timeout, BIT(0));
+ 	}
+ 
+-	if (ret)
++	if (ret) {
+ 		dev_err(&gmu->pdev->dev, "RPMH votes timedout: %d\n", ret);
++		if (adreno_is_gen7_6_0(adreno_dev))
++			for (i = 0; i < ARRAY_SIZE(gen7_6_0_rscc_tcsm_drv0_status_reglist); i++)
++				dev_err(&gmu->pdev->dev, "R73_GMU tcs%d status=%#x\n", i,
++					__raw_readl(gmu->rscc_virt +
++						(gen7_6_0_rscc_tcsm_drv0_status_reglist[i] << 2)));
++		dev_err(&gmu->pdev->dev, "R73_GMU rsc status0=%#x seq_busy=%#x\n",
++			__raw_readl(gmu->rscc_virt + (GEN7_GPU_RSCC_RSC_STATUS0_DRV0 << 2)),
++			__raw_readl(gmu->rscc_virt + (GEN7_RSCC_SEQ_BUSY_DRV0 << 2)));
++	}
+ 
+ 	return ret;
+ }
+diff --git a/drivers/gpu/msm/adreno_gen7_hwsched.c b/drivers/gpu/msm/adreno_gen7_hwsched.c
+index 75c479e..5e97a8c 100644
+--- a/drivers/gpu/msm/adreno_gen7_hwsched.c
++++ b/drivers/gpu/msm/adreno_gen7_hwsched.c
+@@ -367,6 +367,50 @@ void gen7_hwsched_snapshot(struct adreno_device *adreno_dev,
+ 	rcu_read_unlock();
+ }
+ 
++#include <linux/moduleparam.h>
++static unsigned int r73_rsc_wake = 1;
++module_param_named(handoff_rsc_wake, r73_rsc_wake, uint, 0644);
++static bool r73_rsc_reload;
++module_param_named(handoff_rsc_reload, r73_rsc_reload, bool, 0644);
++
++static u32 r73_rscc_read(struct gen7_gmu_device *gmu, u32 offset)
++{
++	return __raw_readl(gmu->rscc_virt + (offset << 2));
++}
++
++/* R73: see patch_kgsl_gmu_handoff.py */
++static void r73_gmu_handoff_rsc(struct adreno_device *adreno_dev)
++{
++	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
++	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
++	struct device *dev = &gmu->pdev->dev;
++	u32 st0, busy, req = 0, ack = 0;
++	int ret;
++
++	st0 = r73_rscc_read(gmu, GEN7_GPU_RSCC_RSC_STATUS0_DRV0);
++	busy = r73_rscc_read(gmu, GEN7_RSCC_SEQ_BUSY_DRV0);
++	gmu_core_regread(device, GEN7_GMU_RSCC_CONTROL_REQ, &req);
++	gmu_core_regread(device, GEN7_GMU_RSCC_CONTROL_ACK, &ack);
++	dev_warn(dev, "R73_GMU first_boot rsc status0=%#x seq_busy=%#x ctrl_req=%#x ctrl_ack=%#x tcs0=%#x tcs1=%#x wake=%u reload=%d\n",
++		 st0, busy, req, ack,
++		 r73_rscc_read(gmu, GEN7_6_0_RSCC_TCS0_DRV0_STATUS),
++		 r73_rscc_read(gmu, GEN7_6_0_RSCC_TCS1_DRV0_STATUS),
++		 r73_rsc_wake, r73_rsc_reload);
++	if (!r73_rsc_wake || (r73_rsc_wake == 1 && !(st0 & BIT(16))))
++		return;
++	set_bit(GMU_PRIV_RSCC_SLEEP_DONE, &gmu->flags);
++	ret = gen7_rscc_wakeup_sequence(adreno_dev);
++	clear_bit(GMU_PRIV_RSCC_SLEEP_DONE, &gmu->flags);
++	gmu_core_regread(device, GEN7_GMU_RSCC_CONTROL_ACK, &ack);
++	dev_warn(dev, "R73_GMU handoff rsc wakeup ret=%d status0=%#x seq_busy=%#x ctrl_ack=%#x\n",
++		 ret, r73_rscc_read(gmu, GEN7_GPU_RSCC_RSC_STATUS0_DRV0),
++		 r73_rscc_read(gmu, GEN7_RSCC_SEQ_BUSY_DRV0), ack);
++	if (ret)
++		gmu_core_regwrite(device, GEN7_GMU_RSCC_CONTROL_REQ, 0);
++	else if (!r73_rsc_reload)
++		set_bit(GMU_PRIV_PDC_RSC_LOADED, &gmu->flags);	/* stock's ucode stays */
++}
++
+ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+ {
+ 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+@@ -386,6 +430,8 @@ static int gen7_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
+ 	if (ret)
+ 		goto gdsc_off;
+ 
++	r73_gmu_handoff_rsc(adreno_dev);
++
+ 	ret = gen7_gmu_load_fw(adreno_dev);
+ 	if (ret)
+ 		goto clks_gdsc_off;
+diff --git a/drivers/gpu/msm/adreno_gen7_hwsched_hfi.c b/drivers/gpu/msm/adreno_gen7_hwsched_hfi.c
+index f818b16..f52b41a 100644
+--- a/drivers/gpu/msm/adreno_gen7_hwsched_hfi.c
++++ b/drivers/gpu/msm/adreno_gen7_hwsched_hfi.c
+@@ -1022,6 +1022,17 @@ static struct hfi_mem_alloc_entry *get_mem_alloc_entry(
+ done:
+ 	hfi->mem_alloc_entries++;
+ 
++	dev_info(&gmu->pdev->dev,
++		"R73: mem alloc #%d kind %d (%s) handle 0x%x flags 0x%x size %llu gpu 0x%llx gmu 0x%x\n",
++		hfi->mem_alloc_entries, desc->mem_kind, memkind_string,
++		desc->gmu_mem_handle, desc->flags, (u64)entry->desc.size,
++		entry->md ? (u64)entry->md->gpuaddr : 0ULL,
++		entry->md ? entry->md->gmuaddr : 0);
++	if (entry->md && !entry->md->gpuaddr && !entry->md->gmuaddr)
++		dev_err(&gmu->pdev->dev,
++			"R73: mem alloc kind %d (%s) has no address\n",
++			desc->mem_kind, memkind_string);
++
+ 	return entry;
+ }
+ 
+diff --git a/drivers/gpu/msm/kgsl.c b/drivers/gpu/msm/kgsl.c
+index fe40c36..22de58d 100644
+--- a/drivers/gpu/msm/kgsl.c
++++ b/drivers/gpu/msm/kgsl.c
+@@ -5056,6 +5056,12 @@ static unsigned long get_svm_unmapped_area(struct file *file,
+ 		entry->memdesc.flags))
+ 		return -ERANGE;
+ 
++	/*
++	 * High hints and MAP_FIXED were tried above against the full SVM range.
++	 * Preserve the vendor's automatic CPU/SVM placement for ordinary mmap.
++	 */
++	end = min_t(u64, end, KGSL_IOMMU_SVM_END64);
++
+ 	/* Find the first gap in the iova map */
+ 	iova = kgsl_mmu_find_svm_region(private->pagetable, start, end,
+ 		len, align);
+diff --git a/drivers/gpu/msm/kgsl_iommu.c b/drivers/gpu/msm/kgsl_iommu.c
+index 13c2b65..11c170e 100644
+--- a/drivers/gpu/msm/kgsl_iommu.c
++++ b/drivers/gpu/msm/kgsl_iommu.c
+@@ -4,6 +4,8 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
++#include <asm/processor.h>
++
+ #include <linux/bitfield.h>
+ #include <linux/compat.h>
+ #include <linux/io.h>
+@@ -37,6 +39,10 @@
+ #define IDR1_NUMPAGENDXB GENMASK(30, 28)
+ #define IDR1_PAGESIZE BIT(31)
+ 
++#define KGSL_IOMMU_IDR2_OFFSET 0x28
++#define IDR2_UBS GENMASK(11, 8)
++#define IDR2_PTFS_4K BIT(12)
++
+ static const struct kgsl_mmu_pt_ops secure_pt_ops;
+ static const struct kgsl_mmu_pt_ops default_pt_ops;
+ static const struct kgsl_mmu_pt_ops iopgtbl_pt_ops;
+@@ -58,6 +64,30 @@ struct kgsl_iommu_addr_entry {
+ 
+ static struct kmem_cache *addr_entry_cache;
+ 
++/*
++ * R73: allow switching the experimental GPU VA48 off at load time
++ * (options msm_kgsl r73_gpu_va48=0) without rebuilding, to A/B GPU hangs.
++ */
++static bool r73_gpu_va48 = true;
++module_param(r73_gpu_va48, bool, 0444);
++MODULE_PARM_DESC(r73_gpu_va48, "R73: enable experimental 48-bit GPU TTBR0 VA (default 1)");
++
++/*
++ * R73: optional per-process GPU VA window overrides for VA48 (0 = built-in).
++ * Read whenever a process pagetable is created, so changing them at runtime
++ * only affects GPU clients started afterwards. Used to test whether GPU
++ * addresses with bit 47 set are what hangs the GPU.
++ */
++static unsigned long r73_va_lo;
++module_param(r73_va_lo, ulong, 0644);
++MODULE_PARM_DESC(r73_va_lo, "R73: VA48 GPU-only range start override (0 = 1<<47)");
++static unsigned long r73_va_hi;
++module_param(r73_va_hi, ulong, 0644);
++MODULE_PARM_DESC(r73_va_hi, "R73: VA48 GPU-only range end override, exclusive (0 = 1<<48)");
++static unsigned long r73_svm_hi;
++module_param(r73_svm_hi, ulong, 0644);
++MODULE_PARM_DESC(r73_svm_hi, "R73: VA48 SVM range end override, exclusive (0 = TASK_SIZE)");
++
+ /* These are dummy TLB ops for the io-pgtable instances */
+ 
+ static void _tlb_flush_all(void *cookie)
+@@ -807,30 +837,46 @@ static void kgsl_iommu_map_secure_global(struct kgsl_mmu *mmu,
+ 
+ #define KGSL_GLOBAL_MEM_PAGES (KGSL_IOMMU_GLOBAL_MEM_SIZE >> PAGE_SHIFT)
+ 
++/*
++ * R73: with split pagetables the globals live in the TTBR1 half at
++ * KGSL_IOMMU_SPLIT_TABLE_BASE, where only this bitmap limits them. 20MB is
++ * too small for the hwsched GMU's context switch records on this GPU (each
++ * is about 4MB): the request failed, was not checked, and the GMU was handed
++ * gpu address 0. Give the split case a much larger window.
++ */
++#define R73_GLOBAL_MEM_PAGES_SPLIT ((128 * SZ_1M) >> PAGE_SHIFT)
++
++static u32 r73_global_pages(struct kgsl_device *device)
++{
++	return test_bit(KGSL_MMU_IOPGTABLE, &device->mmu.features) ?
++		R73_GLOBAL_MEM_PAGES_SPLIT : KGSL_GLOBAL_MEM_PAGES;
++}
++
+ static u64 global_get_offset(struct kgsl_device *device, u64 size,
+ 		unsigned long priv)
+ {
+ 	int start = 0, bit;
++	u32 pages = r73_global_pages(device);
+ 
+ 	if (!device->global_map) {
+ 		device->global_map =
+-			kcalloc(BITS_TO_LONGS(KGSL_GLOBAL_MEM_PAGES),
++			kcalloc(BITS_TO_LONGS(R73_GLOBAL_MEM_PAGES_SPLIT),
+ 			sizeof(unsigned long), GFP_KERNEL);
+ 		if (!device->global_map)
+ 			return (unsigned long) -ENOMEM;
+ 	}
+ 
+ 	if (priv & KGSL_MEMDESC_RANDOM) {
+-		u32 offset = KGSL_GLOBAL_MEM_PAGES - (size >> PAGE_SHIFT);
++		u32 offset = pages - (size >> PAGE_SHIFT);
+ 
+ 		start = get_random_int() % offset;
+ 	}
+ 
+ 	while (start >= 0) {
+ 		bit = bitmap_find_next_zero_area(device->global_map,
+-			KGSL_GLOBAL_MEM_PAGES, start, size >> PAGE_SHIFT, 0);
++			pages, start, size >> PAGE_SHIFT, 0);
+ 
+-		if (bit < KGSL_GLOBAL_MEM_PAGES)
++		if (bit < pages)
+ 			break;
+ 
+ 		/*
+@@ -865,8 +911,12 @@ static void kgsl_iommu_map_global(struct kgsl_mmu *mmu,
+ 		offset = global_get_offset(device, memdesc->size + padding,
+ 			memdesc->priv);
+ 
+-		if (IS_ERR_VALUE(offset))
++		if (IS_ERR_VALUE(offset)) {
++			dev_err(device->dev,
++				"R73: no global VA for %llu bytes (+%u), left unmapped\n",
++				(u64)memdesc->size, padding);
+ 			return;
++		}
+ 
+ 		memdesc->gpuaddr = mmu->defaultpagetable->global_base + offset;
+ 		memdesc->pagetable = mmu->defaultpagetable;
+@@ -1434,6 +1484,7 @@ static int kgsl_iopgtbl_alloc(struct kgsl_iommu_context *ctx, struct kgsl_iommu_
+ {
+ 	struct adreno_smmu_priv *adreno_smmu = dev_get_drvdata(&ctx->pdev->dev);
+ 	const struct io_pgtable_cfg *cfg = NULL;
++	struct kgsl_iommu *iommu = KGSL_IOMMU(ctx->kgsldev);
+ 	void *domain = (void *)adreno_smmu->cookie;
+ 
+ 	if (adreno_smmu->cookie)
+@@ -1444,12 +1495,35 @@ static int kgsl_iopgtbl_alloc(struct kgsl_iommu_context *ctx, struct kgsl_iommu_
+ 	pt->info = adreno_smmu->pgtbl_info;
+ 	pt->info.cfg = *cfg;
+ 	pt->info.cfg.quirks &= ~IO_PGTABLE_QUIRK_ARM_TTBR1;
++
++	/*
++	 * Only this copied configuration changes. The SMMU's own TTBR1
++	 * configuration, and every other domain, are left exactly as they
++	 * were programmed by arm-smmu.
++	 */
++	if (iommu->gpu_va48)
++		pt->info.cfg.ias = 48;
++
+ 	pt->info.cfg.tlb = &kgsl_iopgtbl_tlb_ops;
+ 	pt->pgtbl_ops = qcom_alloc_io_pgtable_ops(QCOM_ARM_64_LPAE_S1, &pt->info, domain);
+ 
+ 	if (!pt->pgtbl_ops)
+ 		return -ENOMEM;
+ 
++	/*
++	 * The allocator may clamp IAS to what it can actually walk. If it did,
++	 * the VA range advertised below would describe addresses the SMMU
++	 * cannot translate, so fail instead of running with a mismatch.
++	 */
++	if (iommu->gpu_va48 && pt->info.cfg.ias != 48) {
++		dev_err(&ctx->pdev->dev,
++			"GPU VA48: TTBR0 allocator returned IAS=%u, refusing an inconsistent VA range\n",
++			pt->info.cfg.ias);
++		qcom_free_io_pgtable_ops(pt->pgtbl_ops);
++		pt->pgtbl_ops = NULL;
++		return -ERANGE;
++	}
++
+ 	pt->ttbr0 = pt->info.cfg.arm_lpae_s1_cfg.ttbr;
+ 
+ 	return 0;
+@@ -1477,8 +1551,10 @@ static struct kgsl_pagetable *kgsl_iommu_default_pagetable(struct kgsl_mmu *mmu)
+ 			iommu_pt->base.compat_va_end = KGSL_MEMSTORE_TOKEN_ADDRESS;
+ 		else
+ 			iommu_pt->base.compat_va_end = KGSL_IOMMU_GLOBAL_MEM_BASE64;
+-		iommu_pt->base.va_start = KGSL_IOMMU_VA_BASE64;
+-		iommu_pt->base.va_end = KGSL_IOMMU_VA_END64;
++		iommu_pt->base.va_start = iommu->gpu_va48 ?
++			KGSL_IOMMU_VA_BASE48 : KGSL_IOMMU_VA_BASE64;
++		iommu_pt->base.va_end = iommu->gpu_va48 ?
++			KGSL_IOMMU_VA_END48 : KGSL_IOMMU_VA_END64;
+ 
+ 	} else {
+ 		iommu_pt->base.va_start = KGSL_IOMMU_SVM_BASE32(mmu);
+@@ -1563,15 +1639,39 @@ static struct kgsl_pagetable *kgsl_iopgtbl_pagetable(struct kgsl_mmu *mmu, u32 n
+ 	if (test_bit(KGSL_MMU_64BIT, &mmu->features)) {
+ 		pt->base.compat_va_start = KGSL_IOMMU_SVM_BASE32(mmu);
+ 		pt->base.compat_va_end = KGSL_MEMSTORE_TOKEN_ADDRESS;
+-		pt->base.va_start = KGSL_IOMMU_VA_BASE64;
+-		pt->base.va_end = KGSL_IOMMU_VA_END64;
++		pt->base.va_start = iommu->gpu_va48 ?
++			KGSL_IOMMU_VA_BASE48 : KGSL_IOMMU_VA_BASE64;
++		pt->base.va_end = iommu->gpu_va48 ?
++			KGSL_IOMMU_VA_END48 : KGSL_IOMMU_VA_END64;
+ 
+ 		if (is_compat_task()) {
+ 			pt->base.svm_start = KGSL_IOMMU_SVM_BASE32(mmu);
+ 			pt->base.svm_end = KGSL_MEMSTORE_TOKEN_ADDRESS;
+ 		} else {
+ 			pt->base.svm_start = KGSL_IOMMU_SVM_BASE64;
+-			pt->base.svm_end = KGSL_IOMMU_SVM_END64;
++			/*
++			 * SVM mirrors CPU addresses, so it must never reach
++			 * past what the CPU itself can map. With CPU VA48
++			 * this is the full 48-bit window; keep the min so
++			 * that a future VA39 CPU build still lines up.
++			 */
++			pt->base.svm_end = iommu->gpu_va48 ?
++				min_t(u64, KGSL_IOMMU_SVM_END48, TASK_SIZE) :
++				KGSL_IOMMU_SVM_END64;
++		}
++
++		if (iommu->gpu_va48) {
++			u64 lo = READ_ONCE(r73_va_lo), hi = READ_ONCE(r73_va_hi);
++			u64 sh = READ_ONCE(r73_svm_hi);
++
++			if (lo && hi > lo && lo >= KGSL_IOMMU_VA_BASE64 &&
++				hi <= KGSL_IOMMU_VA_END48) {
++				pt->base.va_start = lo;
++				pt->base.va_end = hi;
++			}
++			if (!is_compat_task() && sh > KGSL_IOMMU_SVM_BASE64 &&
++				sh < pt->base.svm_end)
++				pt->base.svm_end = sh;
+ 		}
+ 
+ 	} else {
+@@ -2025,7 +2125,14 @@ static uint64_t _get_unmapped_area(struct kgsl_pagetable *pagetable,
+ 	struct rb_node *node = rb_first(&pagetable->rbtree);
+ 	uint64_t start;
+ 
++	/* Validate _get_unmapped_area before unsigned range arithmetic. */
++	if (!size || !align || (align & (align - 1)) ||
++		bottom >= top || bottom > U64_MAX - (align - 1))
++		return (uint64_t) -ENOMEM;
++
+ 	bottom = ALIGN(bottom, align);
++	if (bottom >= top || size > top - bottom)
++		return (uint64_t) -ENOMEM;
+ 	start = bottom;
+ 
+ 	while (node != NULL) {
+@@ -2065,7 +2172,7 @@ static uint64_t _get_unmapped_area(struct kgsl_pagetable *pagetable,
+ 		node = rb_next(node);
+ 	}
+ 
+-	if (start + size <= top)
++	if (start < top && size <= top - start)
+ 		return start;
+ 
+ 	return (uint64_t) -ENOMEM;
+@@ -2080,12 +2187,14 @@ static uint64_t _get_unmapped_area_topdown(struct kgsl_pagetable *pagetable,
+ 	uint64_t mask = ~(align - 1);
+ 	struct kgsl_iommu_addr_entry *entry;
+ 
+-	/* Make sure that the bottom is correctly aligned */
+-	bottom = ALIGN(bottom, align);
++	/* Validate _get_unmapped_area_topdown before unsigned range arithmetic. */
++	if (!size || !align || (align & (align - 1)) ||
++		bottom >= top || bottom > U64_MAX - (align - 1))
++		return (uint64_t) -ENOMEM;
+ 
+-	/* Make sure the requested size will fit in the range */
+-	if (size > (top - bottom))
+-		return -ENOMEM;
++	bottom = ALIGN(bottom, align);
++	if (bottom >= top || size > top - bottom)
++		return (uint64_t) -ENOMEM;
+ 
+ 	/* Walk back through the list to find the highest entry in the range */
+ 	for (node = rb_last(&pagetable->rbtree); node != NULL; node = rb_prev(node)) {
+@@ -2331,8 +2440,10 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
+ 	ret = of_dma_configure(&pdev->dev, node, true);
+ 	of_node_put(node);
+ 
+-	if (ret)
++	if (ret) {
++		dev_warn(&device->pdev->dev, "R73_KGSL %s of_dma_configure ret=%d\n", name, ret);
+ 		return ret;
++	}
+ 
+ 	context->cb_num = -1;
+ 	context->name = name;
+@@ -2346,6 +2457,7 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
+ 	/* Create a new context */
+ 	context->domain = iommu_domain_alloc(&platform_bus_type);
+ 	if (!context->domain) {
++		dev_warn(&device->pdev->dev, "R73_KGSL %s iommu_domain_alloc NULL\n", name);
+ 		/*FIXME: Put back the pdev here? */
+ 		return -ENODEV;
+ 	}
+@@ -2353,6 +2465,7 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
+ 	_enable_gpuhtw_llc(mmu, context->domain);
+ 
+ 	ret = iommu_attach_device(context->domain, &context->pdev->dev);
++	dev_warn(&device->pdev->dev, "R73_KGSL %s iommu_attach_device ret=%d\n", name, ret);
+ 	if (ret) {
+ 		/* FIXME: put back the device here? */
+ 		iommu_domain_free(context->domain);
+@@ -2363,6 +2476,7 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
+ 	iommu_set_fault_handler(context->domain, handler, mmu);
+ 
+ 	context->cb_num = _iommu_domain_context_bank(context->domain);
++	dev_warn(&device->pdev->dev, "R73_KGSL %s cb_num=%d\n", name, context->cb_num);
+ 
+ 	if (context->cb_num >= 0)
+ 		return 0;
+@@ -2390,8 +2504,10 @@ static int iommu_probe_user_context(struct kgsl_device *device,
+ 
+ 	ret = kgsl_iommu_setup_context(mmu, node, &iommu->user_context,
+ 		"gfx3d_user", kgsl_iommu_default_fault_handler);
+-	if (ret)
++	if (ret) {
++		dev_warn(&device->pdev->dev, "R73_KGSL user context ret=%d\n", ret);
+ 		return ret;
++	}
+ 
+ 	/*
+ 	 * It is problematic if smmu driver does system suspend before consumer
+@@ -2410,6 +2526,9 @@ static int iommu_probe_user_context(struct kgsl_device *device,
+ 	ret = kgsl_iommu_setup_context(mmu, node, &iommu->lpac_context,
+ 			"gfx3d_lpac", kgsl_iommu_lpac_fault_handler);
+ 	/* LPAC is optional, ignore setup failures in absence of LPAC feature */
++	if (ret < 0)
++		dev_warn(&device->pdev->dev, "R73_KGSL lpac context ret=%d lpac_feature=%d\n",
++			 ret, ADRENO_FEATURE(adreno_dev, ADRENO_LPAC) ? 1 : 0);
+ 	if ((ret < 0) && ADRENO_FEATURE(adreno_dev, ADRENO_LPAC))
+ 		goto err;
+ 
+@@ -2420,6 +2539,9 @@ static int iommu_probe_user_context(struct kgsl_device *device,
+ 
+ 	/* Make the default pagetable */
+ 	mmu->defaultpagetable = kgsl_iommu_default_pagetable(mmu);
++	dev_warn(&device->pdev->dev, "R73_KGSL default pagetable ret=%ld va48=%d iopgtable=%d\n",
++		 IS_ERR(mmu->defaultpagetable) ? PTR_ERR(mmu->defaultpagetable) : 0L,
++		 iommu->gpu_va48, test_bit(KGSL_MMU_IOPGTABLE, &mmu->features) ? 1 : 0);
+ 	if (IS_ERR(mmu->defaultpagetable))
+ 		return PTR_ERR(mmu->defaultpagetable);
+ 
+@@ -2569,6 +2691,89 @@ static void kgsl_iommu_check_config(struct kgsl_mmu *mmu,
+ 	of_node_put(node);
+ }
+ 
++/*
++ * Decide whether this SMMU can translate 48-bit GPU virtual addresses.
++ *
++ * The register only reads back meaningfully while the SMMU is powered and
++ * clocked, so both are enabled explicitly for the duration of the read and
++ * released again. Any doubt leaves gpu_va48 false, which keeps the shipped
++ * 39-bit behaviour.
++ */
++
++static void kgsl_iommu_probe_gpu_va48(struct kgsl_device *device)
++{
++	struct kgsl_iommu *iommu = KGSL_IOMMU(device);
++	struct kgsl_mmu *mmu = &device->mmu;
++	u32 id2, ubs;
++	int ret;
++
++	iommu->gpu_va48 = false;
++
++	if (!IS_ENABLED(CONFIG_QCOM_KGSL_GPU_VA48))
++		return;
++
++	if (!r73_gpu_va48) {
++		dev_info(&device->pdev->dev,
++			"GPU VA48: disabled by r73_gpu_va48=0; keeping legacy VA\n");
++		return;
++	}
++
++	if (PAGE_SIZE != SZ_4K ||
++		!test_bit(KGSL_MMU_64BIT, &mmu->features) ||
++		!test_bit(KGSL_MMU_IOPGTABLE, &mmu->features) ||
++		!adreno_support_64bit(ADRENO_DEVICE(device)) ||
++		!adreno_is_gen7_6_0(ADRENO_DEVICE(device))) {
++		dev_warn(&device->pdev->dev,
++			"GPU VA48: needs Gen7.6.0, 4K pages and a 64-bit iopgtable; keeping legacy VA\n");
++		return;
++	}
++
++	if (!iommu->regbase || iommu->num_clks <= 0 ||
++		IS_ERR_OR_NULL(iommu->cx_gdsc)) {
++		dev_warn(&device->pdev->dev,
++			"GPU VA48: SMMU registers, clocks or CX unavailable; keeping legacy VA\n");
++		return;
++	}
++
++	ret = regulator_enable(iommu->cx_gdsc);
++	if (ret) {
++		dev_warn(&device->pdev->dev,
++			"GPU VA48: CX regulator enable failed (%d); keeping legacy VA\n", ret);
++		return;
++	}
++
++	ret = clk_bulk_prepare_enable(iommu->num_clks, iommu->clks);
++	if (ret) {
++		dev_warn(&device->pdev->dev,
++			"GPU VA48: SMMU clock enable failed (%d); keeping legacy VA\n", ret);
++		goto out_disable_regulator;
++	}
++
++	id2 = readl_relaxed(iommu->regbase + KGSL_IOMMU_IDR2_OFFSET);
++
++	clk_bulk_disable_unprepare(iommu->num_clks, iommu->clks);
++
++	ubs = FIELD_GET(IDR2_UBS, id2);
++	if (ubs == 5 && (id2 & IDR2_PTFS_4K)) {
++		iommu->gpu_va48 = true;
++		dev_info(&device->pdev->dev,
++			"GPU VA48: SMMU IDR2=%#08x reports 48-bit/4K support; enabling experimental TTBR0 VA48\n",
++			id2);
++	} else {
++		dev_warn(&device->pdev->dev,
++			"GPU VA48: SMMU IDR2=%#08x lacks 48-bit or 4K support; keeping legacy VA\n",
++			id2);
++	}
++
++out_disable_regulator:
++	ret = regulator_disable(iommu->cx_gdsc);
++	if (ret) {
++		iommu->gpu_va48 = false;
++		dev_warn(&device->pdev->dev,
++			"GPU VA48: CX regulator disable failed (%d); keeping legacy VA\n", ret);
++	}
++}
++
+ int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev)
+ {
+ 	u32 val[2];
+@@ -2634,10 +2839,19 @@ int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev)
+ 	/* Peek at the phandle to set up configuration */
+ 	kgsl_iommu_check_config(mmu, node);
+ 
++	/* Decide whether this SMMU may use 48-bit TTBR0 addressing */
++	kgsl_iommu_probe_gpu_va48(device);
++
+ 	/* Probe the default pagetable */
+ 	ret = iommu_probe_user_context(device, node);
+ 	if (ret) {
+-		of_platform_depopulate(&pdev->dev);
++		/*
++		 * R73: of_platform_depopulate() here removes the kgsl-iommu
++		 * children, whose remove calls component_del() while
++		 * component_master_add_with_match() above us still holds
++		 * component_mutex: PID1 deadlocks. Keep the children.
++		 */
++		dev_warn(&device->pdev->dev, "R73_KGSL probe_user_context ret=%d (no depopulate)\n", ret);
+ 		goto err;
+ 	}
+ 
+diff --git a/drivers/gpu/msm/kgsl_iommu.h b/drivers/gpu/msm/kgsl_iommu.h
+index cb7078f..bfae797 100644
+--- a/drivers/gpu/msm/kgsl_iommu.h
++++ b/drivers/gpu/msm/kgsl_iommu.h
+@@ -70,6 +70,16 @@
+ #define KGSL_IOMMU_VA_BASE64		0x4000000000ULL
+ #define KGSL_IOMMU_VA_END64		0x8000000000ULL
+ 
++/*
++ * Experimental GPU-only TTBR0 ranges, used when CONFIG_QCOM_KGSL_GPU_VA48 is
++ * enabled and the SMMU reports 48-bit support. All end addresses are
++ * exclusive. These describe GPU virtual addresses only; nothing here changes
++ * the CPU page tables.
++ */
++#define KGSL_IOMMU_SVM_END48		(1ULL << 48)
++#define KGSL_IOMMU_VA_BASE48		(1ULL << 47)
++#define KGSL_IOMMU_VA_END48		(1ULL << 48)
++
+ #define CP_APERTURE_REG			0
+ #define CP_SMMU_APERTURE_ID		0x1B
+ 
+@@ -170,6 +180,8 @@ struct kgsl_iommu {
+ 	u32 pagesize;
+ 	/** @cx_gdsc: CX GDSC handle in case the IOMMU needs it */
+ 	struct regulator *cx_gdsc;
++	/** @gpu_va48: TTBR0-only 48-bit addressing, set after a powered probe */
++	bool gpu_va48;
+ };
+ 
+ /*
+diff --git a/drivers/net/wireless/cnss2/main.c b/drivers/net/wireless/cnss2/main.c
+index a03743c..3ce376d 100644
+--- a/drivers/net/wireless/cnss2/main.c
++++ b/drivers/net/wireless/cnss2/main.c
+@@ -2774,20 +2774,6 @@ static void cnss_unregister_ramdump_v1(struct cnss_plat_data *plat_priv)
+ 				  ramdump_info->ramdump_pa);
+ }
+ 
+-/**
+- * cnss_ignore_dump_data_reg_fail - Ignore Ramdump table register failure
+- * @ret: Error returned by msm_dump_data_register_nominidump
+- *
+- * For Lahaina GKI boot, we dont have support for mem dump feature. So
+- * ignore failure.
+- *
+- * Return: Same given error code if mem dump feature enabled, 0 otherwise
+- */
+-static int cnss_ignore_dump_data_reg_fail(int ret)
+-{
+-	return ret;
+-}
+-
+ static int cnss_register_ramdump_v2(struct cnss_plat_data *plat_priv)
+ {
+ 	int ret = 0;
+@@ -2822,10 +2808,9 @@ static int cnss_register_ramdump_v2(struct cnss_plat_data *plat_priv)
+ 	ret = msm_dump_data_register_nominidump(MSM_DUMP_TABLE_APPS,
+ 						&dump_entry);
+ 	if (ret) {
+-		ret = cnss_ignore_dump_data_reg_fail(ret);
+-		cnss_pr_err("Failed to setup dump table, %s (%d)\n",
+-			    ret ? "Error" : "Ignoring", ret);
+-		goto free_ramdump;
++		/* R73: no dump table after the handoff; Wi-Fi itself does not need it */
++		pr_warn("R73_CNSS dump table rc=%d ignored\n", ret);
++		ret = 0;
+ 	}
+ 
+ 	info_v2->ramdump_dev = cnss_create_ramdump_device(plat_priv);
+diff --git a/techpack/display/msm/dsi/dsi_clk_manager.c b/techpack/display/msm/dsi/dsi_clk_manager.c
+index 86f74dd..d1ed499 100644
+--- a/techpack/display/msm/dsi/dsi_clk_manager.c
++++ b/techpack/display/msm/dsi/dsi_clk_manager.c
+@@ -10,6 +10,8 @@
+ #include <linux/pm_runtime.h>
+ #include "dsi_clk.h"
+ #include "dsi_defs.h"
++/* R73 */ extern void r73_dcp(const char *fmt, ...) __printf(1, 2);
++
+ 
+ struct dsi_core_clks {
+ 	struct dsi_core_clk_info clks;
+@@ -628,6 +630,7 @@ static int dsi_display_link_clk_enable(struct dsi_link_clks *clks,
+ 	m_clks = &clks[master_ndx];
+ 
+ 	if (l_type & DSI_LINK_LP_CLK) {
++		r73_dcp("clk: link lp");
+ 		rc = dsi_link_lp_clk_start(&m_clks->lp_clks, master_ndx);
+ 		if (rc) {
+ 			DSI_ERR("failed to turn on master lp link clocks, rc=%d\n",
+@@ -638,9 +641,12 @@ static int dsi_display_link_clk_enable(struct dsi_link_clks *clks,
+ 
+ 	if (l_type & DSI_LINK_HS_CLK) {
+ 		if (!mngr->is_cont_splash_enabled) {
++			r73_dcp("clk: phy configure");
+ 			mngr->phy_config_cb(mngr->priv_data, true);
++			r73_dcp("clk: pll on");
+ 			mngr->phy_pll_toggle_cb(mngr->priv_data, true);
+ 		}
++		r73_dcp("clk: link hs");
+ 		rc = dsi_link_hs_clk_start(&m_clks->hs_clks,
+ 			DSI_LINK_CLK_START, master_ndx);
+ 		if (rc) {
+diff --git a/techpack/display/msm/dsi/dsi_display.c b/techpack/display/msm/dsi/dsi_display.c
+index d46bd59..219941a 100644
+--- a/techpack/display/msm/dsi/dsi_display.c
++++ b/techpack/display/msm/dsi/dsi_display.c
+@@ -25,6 +25,8 @@
+ #include "sde_dbg.h"
+ #include "dsi_parser.h"
+ #include "dsi_display_manager.h"
++/* R73 */ extern void r73_dcp(const char *fmt, ...) __printf(1, 2);
++
+ 
+ #define to_dsi_display(x) container_of(x, struct dsi_display, host)
+ #define INT_BASE_10 10
+@@ -3730,6 +3732,7 @@ int dsi_display_phy_enable(struct dsi_display *display, enum dsi_phy_pll_source
+ 
+ 	m_ctrl = &display->ctrl[display->clk_master_idx];
+ 
++	r73_dcp("phy: master");
+ 	rc = dsi_phy_enable(m_ctrl->phy, &display->config,
+ 			m_src, true, skip_op);
+ 	if (rc) {
+@@ -3743,6 +3746,7 @@ int dsi_display_phy_enable(struct dsi_display *display, enum dsi_phy_pll_source
+ 		if (!ctrl->ctrl || (ctrl == m_ctrl))
+ 			continue;
+ 
++		r73_dcp("phy: slave");
+ 		rc = dsi_phy_enable(ctrl->phy, &display->config,
+ 				DSI_PLL_SOURCE_NON_NATIVE, true, skip_op);
+ 		if (rc) {
+@@ -8785,6 +8789,7 @@ int dsi_display_prepare(struct dsi_display *display)
+ 	dsi_display_set_ctrl_esd_check_flag(display, false);
+ 
+ 	/* Set up ctrl isr before enabling core clk */
++	r73_dcp("dsi: isr configure");
+ 	if (!display->trusted_vm_env)
+ 		dsi_display_ctrl_isr_configure(display, true);
+ 
+@@ -8813,6 +8818,7 @@ int dsi_display_prepare(struct dsi_display *display)
+ 		 * pre prepare since the regulator vote is already
+ 		 * taken care in splash resource init
+ 		 */
++		r73_dcp("dsi: panel pre_prepare");
+ 		rc = dsi_display_mgr_panel_pre_prepare(display);
+ 		if (rc) {
+ 			DSI_ERR("[%s] panel pre-prepare failed, rc=%d\n",
+@@ -8821,6 +8827,7 @@ int dsi_display_prepare(struct dsi_display *display)
+ 		}
+ 	}
+ 
++	r73_dcp("dsi: core clk on");
+ 	rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+ 			DSI_CORE_CLK, DSI_CLK_ON);
+ 	if (rc) {
+@@ -8837,6 +8844,7 @@ int dsi_display_prepare(struct dsi_display *display)
+ 	 * is powered on, phy init needs to be done unconditionally.
+ 	 */
+ 	if (!display->panel->ulps_suspend_enabled || !display->ulps_enabled) {
++		r73_dcp("dsi: phy enable");
+ 		rc = dsi_display_mgr_phy_enable(display);
+ 		if (rc) {
+ 			DSI_ERR("[%s] failed to enable DSI PHY, rc=%d\n",
+@@ -8845,6 +8853,7 @@ int dsi_display_prepare(struct dsi_display *display)
+ 		}
+ 	}
+ 
++	r73_dcp("dsi: ctrl init");
+ 	rc = dsi_display_ctrl_init(display);
+ 	if (rc) {
+ 		DSI_ERR("[%s] failed to setup DSI controller, rc=%d\n",
+@@ -8854,6 +8863,7 @@ int dsi_display_prepare(struct dsi_display *display)
+ 	/* Set up DSI ERROR event callback */
+ 	dsi_display_register_error_handler(display);
+ 
++	r73_dcp("dsi: host enable");
+ 	rc = dsi_display_ctrl_host_enable(display);
+ 	if (rc) {
+ 		DSI_ERR("[%s] failed to enable DSI host, rc=%d\n",
+@@ -8861,6 +8871,7 @@ int dsi_display_prepare(struct dsi_display *display)
+ 		goto error_ctrl_deinit;
+ 	}
+ 
++	r73_dcp("dsi: link clk on");
+ 	rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+ 			DSI_LINK_CLK, DSI_CLK_ON);
+ 	if (rc) {
+@@ -8875,6 +8886,7 @@ int dsi_display_prepare(struct dsi_display *display)
+ 		 * ctl reset since the pnael and ctrl is already in active
+ 		 * state and panel on commands are not needed
+ 		 */
++		r73_dcp("dsi: soft reset");
+ 		rc = dsi_display_soft_reset(display);
+ 		if (rc) {
+ 			DSI_ERR("[%s] failed soft reset, rc=%d\n",
+@@ -8883,6 +8895,7 @@ int dsi_display_prepare(struct dsi_display *display)
+ 		}
+ 
+ 		if (!display->poms_pending) {
++			r73_dcp("dsi: panel prepare");
+ 			rc = dsi_panel_prepare(display->panel);
+ 			if (rc) {
+ 				DSI_ERR("[%s] panel prepare failed, rc=%d\n",
+@@ -9248,6 +9261,7 @@ int dsi_display_enable(struct dsi_display *display)
+ 			goto error;
+ 		}
+ 	} else if (!display->poms_pending) {
++		r73_dcp("dsi: panel enable (init cmds)");
+ 		rc = dsi_panel_enable(display->panel);
+ 		if (rc) {
+ 			DSI_ERR("[%s] failed to enable DSI panel, rc=%d\n",
+@@ -9262,6 +9276,7 @@ int dsi_display_enable(struct dsi_display *display)
+ 			mode->priv_info->use_default_pps &&
+ 		!(mode->dsi_mode_flags & DSI_MODE_FLAG_DMS_FPS) &&
+ 		!(display->panel->host_config.skip_pps_update)) {
++		r73_dcp("dsi: pps");
+ 		rc = dsi_panel_update_pps(display->panel);
+ 		if (rc) {
+ 			DSI_ERR("[%s] panel pps cmd update failed, rc=%d\n",
+@@ -9281,6 +9296,7 @@ int dsi_display_enable(struct dsi_display *display)
+ 
+ 	if (display->config.panel_mode == DSI_OP_VIDEO_MODE) {
+ 		DSI_DEBUG("%s:enable video timing eng\n", __func__);
++		r73_dcp("dsi: video engine");
+ 		rc = dsi_display_vid_engine_enable(display);
+ 		if (rc) {
+ 			DSI_ERR("[%s]failed to enable DSI video engine, rc=%d\n",
+diff --git a/techpack/display/msm/dsi/dsi_drm.c b/techpack/display/msm/dsi/dsi_drm.c
+index 331743f..91fe4be 100644
+--- a/techpack/display/msm/dsi/dsi_drm.c
++++ b/techpack/display/msm/dsi/dsi_drm.c
+@@ -15,6 +15,8 @@
+ #include "sde_dbg.h"
+ #include "msm_drv.h"
+ #include "sde_encoder.h"
++/* R73 */ extern void r73_dcp(const char *fmt, ...) __printf(1, 2);
++
+ 
+ #define to_dsi_bridge(x)     container_of((x), struct dsi_bridge, base)
+ #define to_dsi_state(x)      container_of((x), struct dsi_connector_state, base)
+@@ -216,6 +218,7 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
+ 		atomic_set(&c_bridge->display->panel->esd_recovery_pending, 0);
+ 
+ 	/* By this point mode should have been validated through mode_fixup */
++	r73_dcp("dsi: set_mode");
+ 	rc = dsi_display_set_mode(c_bridge->display,
+ 			&(c_bridge->dsi_mode), 0x0);
+ 	if (rc) {
+@@ -250,6 +253,7 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
+ 	}
+ 	SDE_ATRACE_END("dsi_display_enable");
+ 
++	r73_dcp("dsi: splash cleanup");
+ 	rc = dsi_display_splash_res_cleanup(c_bridge->display);
+ 	if (rc)
+ 		DSI_ERR("Continuous splash pipeline cleanup failed, rc=%d\n",
+diff --git a/techpack/display/msm/dsi/dsi_panel.c b/techpack/display/msm/dsi/dsi_panel.c
+index 684215a..54a4d75 100644
+--- a/techpack/display/msm/dsi/dsi_panel.c
++++ b/techpack/display/msm/dsi/dsi_panel.c
+@@ -23,6 +23,8 @@
+ #include "sde_dsc_helper.h"
+ #include "sde_trace.h"
+ #include "sde_vdc_helper.h"
++/* R73 */ extern void r73_dcp(const char *fmt, ...) __printf(1, 2);
++
+ 
+ /**
+  * topology is currently defined by a set of following 3 values:
+@@ -412,6 +414,7 @@ static int dsi_panel_power_on(struct dsi_panel *panel)
+ 
+ 	t_start_ns = ktime_get();
+ 
++	r73_dcp("panel: regulators");
+ 	rc = dsi_pwr_enable_regulator(&panel->power_info, true);
+ 	if (rc) {
+ 		DSI_ERR("[%s] failed to enable vregs, rc=%d\n",
+@@ -419,12 +422,14 @@ static int dsi_panel_power_on(struct dsi_panel *panel)
+ 		goto exit;
+ 	}
+ 
++	r73_dcp("panel: pinctrl");
+ 	rc = dsi_panel_set_pinctrl_state(panel, true);
+ 	if (rc) {
+ 		DSI_ERR("[%s] failed to set pinctrl, rc=%d\n", panel->name, rc);
+ 		goto error_disable_vregs;
+ 	}
+ 
++	r73_dcp("panel: reset");
+ 	rc = dsi_panel_reset(panel);
+ 	if (rc) {
+ 		DSI_ERR("[%s] failed to reset panel, rc=%d\n", panel->name, rc);
+diff --git a/techpack/display/msm/msm_atomic.c b/techpack/display/msm/msm_atomic.c
+index f23aea3..d7efa2a 100644
+--- a/techpack/display/msm/msm_atomic.c
++++ b/techpack/display/msm/msm_atomic.c
+@@ -24,6 +24,8 @@
+ #include "msm_kms.h"
+ #include "sde_trace.h"
+ #include <drm/drm_atomic_uapi.h>
++/* R73 */ extern void r73_dcp(const char *fmt, ...) __printf(1, 2);
++
+ 
+ #define MULTIPLE_CONN_DETECTED(x) (x > 1)
+ 
+@@ -423,6 +425,7 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
+ 			DRM_DEBUG_ATOMIC("enabling [CRTC:%d]\n",
+ 					 crtc->base.id);
+ 
++			r73_dcp("enables: crtc %d", crtc->base.id);
+ 			if (funcs->atomic_enable)
+ 				funcs->atomic_enable(crtc, old_crtc_state);
+ 			else
+@@ -473,9 +476,11 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
+ 		 * it away), so we won't call enable hooks twice.
+ 		 */
+ 		bridge = drm_bridge_chain_get_first_bridge(encoder);
++		r73_dcp("enables: bridge pre_enable");
+ 		drm_bridge_chain_pre_enable(bridge);
+ 		++bridge_enable_count;
+ 
++		r73_dcp("enables: encoder enable");
+ 		if (funcs->enable)
+ 			funcs->enable(encoder);
+ 		else
+@@ -484,6 +489,7 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
+ 
+ 	if (kms && kms->funcs && kms->funcs->commit) {
+ 		DRM_DEBUG_ATOMIC("triggering commit\n");
++		r73_dcp("enables: kms commit (kickoff)");
+ 		kms->funcs->commit(kms, old_state);
+ 	}
+ 
+@@ -518,6 +524,7 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
+ 				 encoder->base.id, encoder->name);
+ 
+ 		bridge = drm_bridge_chain_get_first_bridge(encoder);
++		r73_dcp("enables: bridge enable");
+ 		drm_bridge_chain_enable(bridge);
+ 	}
+ 	SDE_ATRACE_END("msm_enable");
+@@ -554,15 +561,19 @@ static void complete_commit(struct msm_commit *c)
+ 	struct msm_drm_private *priv = dev->dev_private;
+ 	struct msm_kms *kms = priv->kms;
+ 
++	r73_dcp("commit: begin, wait fences");
+ 	drm_atomic_helper_wait_for_fences(dev, state, false);
+ 
+ 	kms->funcs->prepare_commit(kms, state);
+ 
++	r73_dcp("commit: modeset disables");
+ 	msm_atomic_helper_commit_modeset_disables(dev, state);
+ 
++	r73_dcp("commit: planes");
+ 	drm_atomic_helper_commit_planes(dev, state,
+ 				DRM_PLANE_COMMIT_ACTIVE_ONLY);
+ 
++	r73_dcp("commit: modeset enables");
+ 	msm_atomic_helper_commit_modeset_enables(dev, state);
+ 
+ 	/* NOTE: _wait_for_vblanks() only waits for vblank on
+@@ -578,10 +589,12 @@ static void complete_commit(struct msm_commit *c)
+ 	 * not be critical path)
+ 	 */
+ 
++	r73_dcp("commit: wait done");
+ 	msm_atomic_wait_for_commit_done(dev, state);
+ 
+ 	drm_atomic_helper_cleanup_planes(dev, state);
+ 
++	r73_dcp("commit: complete");
+ 	kms->funcs->complete_commit(kms, state);
+ 
+ 	drm_atomic_state_put(state);
+diff --git a/techpack/display/msm/msm_smmu.c b/techpack/display/msm/msm_smmu.c
+index 1c131e7..cadae9b 100644
+--- a/techpack/display/msm/msm_smmu.c
++++ b/techpack/display/msm/msm_smmu.c
+@@ -442,8 +442,9 @@ static int msm_smmu_fault_handler(struct iommu_domain *domain,
+ 
+ 	/* see iommu.h for fault flags definition */
+ 	SDE_EVT32(iova, flags);
+-	DRM_ERROR("trigger dump, iova=0x%08lx, flags=0x%x\n", iova, flags);
+-	DRM_ERROR("SMMU device:%s", client->dev ? client->dev->kobj.name : "");
++	/* R73: rate limited, a scanout fault storm must not wedge a CPU in printk */
++	pr_err_ratelimited("R73_SDE smmu fault dev=%s iova=0x%08lx flags=0x%x\n",
++			   client->dev ? client->dev->kobj.name : "", iova, flags);
+ 
+ 	/*
+ 	 * return -ENOSYS to allow smmu driver to dump out useful
+diff --git a/techpack/display/msm/sde/sde_crtc.c b/techpack/display/msm/sde/sde_crtc.c
+index dd3038c..c8f6226 100644
+--- a/techpack/display/msm/sde/sde_crtc.c
++++ b/techpack/display/msm/sde/sde_crtc.c
+@@ -43,6 +43,8 @@
+ #include "sde_trace.h"
+ #include "msm_drv.h"
+ #include "sde_vm.h"
++/* R73 */ extern void r73_dcp(const char *fmt, ...) __printf(1, 2);
++
+ 
+ #define SDE_PSTATES_MAX (SDE_STAGE_MAX * 4)
+ #define SDE_MULTIRECT_PLANE_MAX (SDE_STAGE_MAX * 2)
+@@ -4320,6 +4322,7 @@ static void sde_crtc_atomic_begin(struct drm_crtc *crtc,
+ 	cstate = to_sde_crtc_state(crtc->state);
+ 	dev = crtc->dev;
+ 
++	r73_dcp("begin: setup mixers n=%d", sde_crtc->num_mixers);
+ 	if (!sde_crtc->num_mixers) {
+ 		_sde_crtc_setup_mixers(crtc);
+ 		_sde_crtc_setup_is_ppsplit(crtc->state);
+@@ -4352,6 +4355,7 @@ static void sde_crtc_atomic_begin(struct drm_crtc *crtc,
+ 	}
+ 
+ 	/* update performance setting */
++	r73_dcp("begin: perf update");
+ 	sde_core_perf_crtc_update(crtc, 1, false);
+ 
+ 	/*
+@@ -4362,6 +4366,7 @@ static void sde_crtc_atomic_begin(struct drm_crtc *crtc,
+ 	if (unlikely(!sde_crtc->num_mixers))
+ 		goto end;
+ 
++	r73_dcp("begin: blend setup");
+ 	_sde_crtc_blend_setup(crtc, old_state, true);
+ 	_sde_crtc_dest_scaler_setup(crtc);
+ 	sde_cp_crtc_apply_noise(crtc, old_state);
+@@ -4834,6 +4839,7 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
+ 		 */
+ 		params.affected_displays = _sde_crtc_get_displays_affected(crtc,
+ 				crtc->state);
++		r73_dcp("crtc: prepare kickoff");
+ 		if (sde_encoder_prepare_for_kickoff(encoder, &params))
+ 			sde_crtc->needs_hw_reset = true;
+ 
+@@ -4883,6 +4889,7 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
+ 		if (encoder->crtc != crtc)
+ 			continue;
+ 
++		r73_dcp("crtc: encoder kickoff");
+ 		sde_encoder_kickoff(encoder, true);
+ 	}
+ 	sde_crtc->kickoff_in_progress = false;
+diff --git a/techpack/display/msm/sde/sde_encoder.c b/techpack/display/msm/sde/sde_encoder.c
+index d89d574..7096340 100644
+--- a/techpack/display/msm/sde/sde_encoder.c
++++ b/techpack/display/msm/sde/sde_encoder.c
+@@ -44,6 +44,8 @@
+ #include "sde_hw_qdss.h"
+ #include "sde_encoder_dce.h"
+ #include "sde_vm.h"
++/* R73 */ extern void r73_dcp(const char *fmt, ...) __printf(1, 2);
++
+ 
+ #define SDE_DEBUG_ENC(e, fmt, ...) SDE_DEBUG("enc%d " fmt,\
+ 		(e) ? (e)->base.base.id : -1, ##__VA_ARGS__)
+@@ -3516,6 +3518,7 @@ static void sde_encoder_virt_enable(struct drm_encoder *drm_enc)
+ 		kthread_init_delayed_work(&sde_enc->delayed_off_work,
+ 			sde_encoder_off_work);
+ 
++	r73_dcp("enc: resource control");
+ 	ret = sde_encoder_resource_control(drm_enc, SDE_ENC_RC_EVENT_KICKOFF);
+ 	if (ret) {
+ 		SDE_ERROR_ENC(sde_enc, "sde resource control failed: %d\n",
+@@ -3528,8 +3531,10 @@ static void sde_encoder_virt_enable(struct drm_encoder *drm_enc)
+ 
+ 	/* turn off vsync_in to update tear check configuration */
+ 	sde_encoder_control_te(drm_enc, false);
++	r73_dcp("enc: populate phys");
+ 	sde_encoder_populate_encoder_phys(drm_enc, sde_enc, msm_mode);
+ 
++	r73_dcp("enc: enable helper");
+ 	_sde_encoder_virt_enable_helper(drm_enc);
+ 	sde_encoder_control_te(drm_enc, true);
+ }
+diff --git a/techpack/display/msm/sde/sde_kms.c b/techpack/display/msm/sde/sde_kms.c
+index 4fc1fde..f54ec37 100644
+--- a/techpack/display/msm/sde/sde_kms.c
++++ b/techpack/display/msm/sde/sde_kms.c
+@@ -23,6 +23,7 @@
+ #include <drm/drm_fixed.h>
+ #include <drm/drm_panel.h>
+ #include <linux/debugfs.h>
++#include <linux/delay.h>
+ #include <linux/of_address.h>
+ #include <linux/of_irq.h>
+ #include <linux/dma-buf.h>
+@@ -115,6 +116,58 @@ module_param(sdecustom, bool, 0400);
+ MODULE_PARM_DESC(sdecustom, "Enable customizations for sde clients");
+ 
+ static int sde_kms_hw_init(struct msm_kms *kms);
++/* R73: delay after each checkpoint. 150 ms is the only value known to work (r73z28..z32);
++ * with 0 the kernel hard-hangs somewhere after "splash regions" (r73z33, r73z34). */
++static unsigned int r73_cp_ms = 150;
++module_param_named(r73_cp_ms, r73_cp_ms, uint, 0644);
++static bool r73_splash_probe = true;
++module_param_named(r73_splash_probe, r73_splash_probe, bool, 0644);
++static void __iomem *r73_cc_base;
++#define r73_cc_r(off) readl_relaxed(r73_cc_base + (off))
++/* true when the MDP core clock and the MDSS core GDSC both read as on */
++void r73_rsc_dump_now(const char *tag);
++/* count how often the MDP PLL, branch clock or GDSC reads as off within ~25 ms */
++static void r73_cc_sample(const char *tag)
++{
++	u32 i, v, pll = 0, mdp = 0, gdsc = 0, flips = 0, last = ~0u;
++
++	for (i = 0; i < 4000; i++) {
++		v = r73_cc_r(0x0);
++		pll += !(v & BIT(31));
++		flips += last != ~0u && v != last;
++		last = v;
++		mdp += !!(r73_cc_r(0x800c) & BIT(31));
++		gdsc += !(r73_cc_r(0x9000) & BIT(31));
++		udelay(5);
++	}
++	pr_warn("R73_SDE sample %s n=%u pll_unlocked=%u pll_flips=%u mdp_off=%u gdsc_off=%u\n",
++		tag, i, pll, flips, mdp, gdsc);
++	r73_rsc_dump_now(tag);
++}
++
++static bool r73_sde_cc_check(const char *tag, bool print)
++{
++	u32 mdp, gdsc;
++
++	if (!r73_cc_base)
++		r73_cc_base = ioremap(0xaf00000, 0x20000);
++	if (!r73_cc_base)
++		return true;
++	mdp = r73_cc_r(0x800c);
++	gdsc = r73_cc_r(0x9000);
++	if (print)
++		pr_warn("R73_SDE cc %s pll0=%#x/%#x/%#x pll1=%#x mdp_rcg=%#x/%#x ahb_rcg=%#x/%#x mdp=%#x lut=%#x vsync=%#x ahb=%#x ngdsc_ahb=%#x rscc_ahb=%#x gdsc=%#x int2=%#x misc=%#x\n",
++			tag, r73_cc_r(0x0), r73_cc_r(0x4), r73_cc_r(0x10), r73_cc_r(0x1000),
++			r73_cc_r(0x80dc), r73_cc_r(0x80e0), r73_cc_r(0x82ec), r73_cc_r(0x82f0),
++			mdp, r73_cc_r(0x8018), r73_cc_r(0x8024), r73_cc_r(0x80a8),
++			r73_cc_r(0xc004), r73_cc_r(0xc00c), gdsc, r73_cc_r(0xb000),
++			r73_cc_r(0xf000));
++	if (print)
++		r73_cc_sample(tag);
++	return !(mdp & BIT(31)) && (gdsc & BIT(31));
++}
++
++#define R73_SDE_CP(fmt, ...) do { pr_warn("R73_SDE " fmt "\n", ##__VA_ARGS__); if (r73_cp_ms) msleep(r73_cp_ms); } while (0)
+ static int _sde_kms_mmu_destroy(struct sde_kms *sde_kms);
+ static int _sde_kms_mmu_init(struct sde_kms *sde_kms);
+ static int _sde_kms_register_events(struct msm_kms *kms,
+@@ -1186,6 +1239,25 @@ bool sde_kms_hw_fence_enabled(struct sde_kms *sde_kms)
+ 	return true;
+ }
+ 
++static int r73_dcp_left = 160;
++module_param_named(r73_dcp_left, r73_dcp_left, int, 0644);
++void r73_dcp(const char *fmt, ...)
++{
++	struct va_format vaf;
++	va_list args;
++
++	if (r73_dcp_left <= 0)
++		return;
++	r73_dcp_left--;
++	va_start(args, fmt);
++	vaf.fmt = fmt;
++	vaf.va = &args;
++	pr_warn("R73_DCP %pV\n", &vaf);
++	va_end(args);
++	if (r73_cp_ms && !in_atomic() && !irqs_disabled())
++		msleep(r73_cp_ms);
++}
++
+ static void sde_kms_prepare_commit(struct msm_kms *kms,
+ 		struct drm_atomic_state *state)
+ {
+@@ -1208,6 +1280,7 @@ static void sde_kms_prepare_commit(struct msm_kms *kms,
+ 	priv = dev->dev_private;
+ 
+ 	SDE_ATRACE_BEGIN("prepare_commit");
++	r73_dcp("prepare: pm_runtime_get active=%d", pm_runtime_active(sde_kms->dev->dev));
+ 	rc = pm_runtime_get_sync(sde_kms->dev->dev);
+ 	if (rc < 0) {
+ 		SDE_ERROR("failed to enable power resources %d\n", rc);
+@@ -1215,6 +1288,9 @@ static void sde_kms_prepare_commit(struct msm_kms *kms,
+ 		goto end;
+ 	}
+ 
++	r73_dcp("prepare: powered rc=%d first=%d", rc, sde_kms->first_kickoff);
++	if (r73_dcp_left > 0)
++		r73_sde_cc_check("commit", true);
+ 	if (sde_kms->first_kickoff) {
+ 		sde_power_scale_reg_bus(&priv->phandle, VOTE_INDEX_HIGH, false);
+ 		sde_kms->first_kickoff = false;
+@@ -1236,6 +1312,7 @@ static void sde_kms_prepare_commit(struct msm_kms *kms,
+ 	 * configuration only after completing preparation for secure
+ 	 * transitions prepare below if any transtions is required.
+ 	 */
++	r73_dcp("prepare: secure transition");
+ 	sde_kms_prepare_secure_transition(kms, state);
+ 
+ 	vm_ops = sde_vm_get_ops(sde_kms);
+@@ -4228,6 +4305,7 @@ static int _sde_kms_mmu_init(struct sde_kms *sde_kms)
+ 			continue;
+ 		}
+ 
++		R73_SDE_CP("mmu_init dom=%d mmu ok", i);
+ 		aspace = msm_gem_smmu_address_space_create(sde_kms->dev,
+ 			mmu, "sde");
+ 		if (IS_ERR(aspace)) {
+@@ -4253,8 +4331,10 @@ static int _sde_kms_mmu_init(struct sde_kms *sde_kms)
+ 		 * disable early-map which would have been enabled during
+ 		 * bootup by smmu through the device-tree hint for cont-spash
+ 		 */
++		R73_SDE_CP("mmu_init dom=%d splash mapped, enabling s1 (early_map=0)", i);
+ 		ret = mmu->funcs->set_attribute(mmu, DOMAIN_ATTR_EARLY_MAP,
+ 				 &early_map);
++		R73_SDE_CP("mmu_init dom=%d early_map cleared ret=%d", i, ret);
+ 		if (ret) {
+ 			SDE_ERROR("failed to set_att ret:%d, early_map:%d\n",
+ 					ret, early_map);
+@@ -4831,6 +4911,7 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
+ 	sde_kms->core_rev = sde_kms->catalog->hwversion;
+ 
+ 	pr_info("sde hardware revision:0x%x\n", sde_kms->core_rev);
++	R73_SDE_CP("catalog ok rev=0x%x", sde_kms->core_rev);
+ 
+ 	/* initialize power domain if defined */
+ 	rc = _sde_kms_hw_init_power_helper(dev, sde_kms);
+@@ -4839,7 +4920,9 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
+ 		goto genpd_err;
+ 	}
+ 
++	R73_SDE_CP("power_helper ok");
+ 	rc = _sde_kms_mmu_init(sde_kms);
++	R73_SDE_CP("mmu_init rc=%d", rc);
+ 	if (rc) {
+ 		SDE_ERROR("sde_kms_mmu_init failed: %d\n", rc);
+ 		goto power_error;
+@@ -4854,6 +4937,7 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
+ 		goto power_error;
+ 	}
+ 
++	R73_SDE_CP("reg_dma ok");
+ 	sde_dbg_init_dbg_buses(dev, sde_kms->core_rev);
+ 
+ 	rm = &sde_kms->rm;
+@@ -4865,6 +4949,8 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
+ 	}
+ 
+ 	sde_kms->rm_init = true;
++	r73_sde_cc_check("rm_init", true);
++	R73_SDE_CP("rm_init ok");
+ 
+ 	sde_kms->hw_intr = sde_hw_intr_init(sde_kms->mmio, sde_kms->catalog);
+ 	if (IS_ERR_OR_NULL(sde_kms->hw_intr)) {
+@@ -4884,8 +4970,28 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
+ 		int ret, display_count =
+ 			sde_kms->splash_data.num_splash_displays;
+ 
+-		ret = sde_rm_cont_splash_res_init(priv, &sde_kms->rm,
++		R73_SDE_CP("hw_intr ok, cont_splash_res_init regions=%d displays=%d",
++			   sde_kms->splash_data.num_splash_regions, display_count);
++		if (!r73_sde_cc_check("pre-ctl", true) && r73_cc_base) {
++			writel_relaxed(r73_cc_r(0xf000) & ~0x10, r73_cc_base + 0xf000);
++			wmb(); /* hardware gating of the MDP clocks off */
++			usleep_range(500, 1000);
++			r73_sde_cc_check("ungated", true);
++		}
++		if (r73_cp_ms)
++			msleep(40);
++		if (!r73_splash_probe) {
++			pr_warn("R73_SDE cont splash probe skipped (r73_splash_probe=0)\n");
++			ret = 0;
++		} else if (r73_sde_cc_check("final", false)) {
++			ret = sde_rm_cont_splash_res_init(priv, &sde_kms->rm,
+ 				&sde_kms->splash_data, sde_kms->catalog);
++		} else {
++			pr_warn("R73_SDE mdp clock or gdsc off, skipping the cont splash probe\n");
++			ret = 0;
++		}
++		R73_SDE_CP("cont_splash_res_init ret=%d en0=%d", ret,
++			   display_count ? sde_kms->splash_data.splash_display[0].cont_splash_enabled : -1);
+ 
+ 		for (i = 0; i < display_count; i++) {
+ 			display = &sde_kms->splash_data.splash_display[i];
+@@ -4899,6 +5005,7 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
+ 		}
+ 	}
+ 
++	R73_SDE_CP("get_mdp");
+ 	sde_kms->hw_mdp = sde_rm_get_mdp(&sde_kms->rm);
+ 	if (IS_ERR_OR_NULL(sde_kms->hw_mdp)) {
+ 		rc = PTR_ERR(sde_kms->hw_mdp);
+@@ -4924,6 +5031,7 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
+ 		}
+ 	}
+ 
++	R73_SDE_CP("vbif ok");
+ 	if (sde_kms->catalog->uidle_cfg.uidle_rev) {
+ 		sde_kms->hw_uidle = sde_hw_uidle_init(UIDLE, sde_kms->mmio,
+ 			sde_kms->mmio_len, sde_kms->catalog);
+@@ -5091,7 +5199,9 @@ static int sde_kms_hw_init(struct msm_kms *kms)
+ 		goto end;
+ 	}
+ 
++	R73_SDE_CP("hw_init begin");
+ 	rc = _sde_kms_hw_init_ioremap(sde_kms, platformdev);
++	R73_SDE_CP("ioremap rc=%d", rc);
+ 	if (rc)
+ 		goto error;
+ 
+@@ -5099,7 +5209,16 @@ static int sde_kms_hw_init(struct msm_kms *kms)
+ 	if (rc)
+ 		SDE_DEBUG("sde splash data fetch failed: %d\n", rc);
+ 
++	R73_SDE_CP("splash regions=%d displays=%d", sde_kms->splash_data.num_splash_regions,
++		   sde_kms->splash_data.num_splash_displays);
++	/* R73z34: without the old per-checkpoint msleep(150)s the kernel hard-hangs
++	 * right here (r73z33: last line was the one above; the next step reads the
++	 * MDSS hw version register). >=450 ms after bind it works (r73z28..z32). */
++	r73_sde_cc_check("pre-catalog", true);
++	R73_SDE_CP("pre-catalog power_enabled=%d rpm_active=%d cp_ms=%u",
++		   sde_kms_power_resource_is_enabled(dev), pm_runtime_active(dev->dev), r73_cp_ms);
+ 	rc = _sde_kms_hw_init_blocks(sde_kms, dev, priv);
++	R73_SDE_CP("blocks rc=%d", rc);
+ 	if (rc)
+ 		goto error;
+ 
+@@ -5122,7 +5241,9 @@ static int sde_kms_hw_init(struct msm_kms *kms)
+ 	/*
+ 	 * Handle (re)initializations during power enable
+ 	 */
++	R73_SDE_CP("post_enable event");
+ 	sde_kms_handle_power_event(SDE_POWER_EVENT_POST_ENABLE, sde_kms);
++	R73_SDE_CP("post_enable done");
+ 	sde_kms->power_event = sde_power_handle_register_event(&priv->phandle,
+ 			SDE_POWER_EVENT_POST_ENABLE |
+ 			SDE_POWER_EVENT_PRE_DISABLE,
+diff --git a/techpack/display/msm/sde/sde_plane.c b/techpack/display/msm/sde/sde_plane.c
+index f7dce1a..f654abc 100644
+--- a/techpack/display/msm/sde/sde_plane.c
++++ b/techpack/display/msm/sde/sde_plane.c
+@@ -37,6 +37,8 @@
+ #include "sde_vbif.h"
+ #include "sde_plane.h"
+ #include "sde_color_processing.h"
++/* R73 */ extern void r73_dcp(const char *fmt, ...) __printf(1, 2);
++
+ 
+ #define SDE_DEBUG_PLANE(pl, fmt, ...) SDE_DEBUG("plane%d " fmt,\
+ 		(pl) ? (pl)->base.base.id : -1, ##__VA_ARGS__)
+@@ -3642,6 +3644,7 @@ static int sde_plane_sspp_atomic_update(struct drm_plane *plane,
+ 	if (pstate->dirty & SDE_PLANE_DIRTY_RECTS)
+ 		memset(&(psde->pipe_cfg), 0, sizeof(struct sde_hw_pipe_cfg));
+ 
++	r73_dcp("plane%d: scanout", plane->base.id);
+ 	_sde_plane_set_scanout(plane, pstate, &psde->pipe_cfg, fb);
+ 
+ 	is_rt = sde_crtc_is_rt_client(crtc, crtc->state);
+@@ -3657,6 +3660,7 @@ static int sde_plane_sspp_atomic_update(struct drm_plane *plane,
+ 
+ 	_sde_plane_set_qos_ctrl(plane, false, SDE_PLANE_QOS_PANIC_CTRL);
+ 
++	r73_dcp("plane%d: properties", plane->base.id);
+ 	_sde_plane_update_properties(plane, crtc, fb);
+ 
+ 	return 0;
+diff --git a/techpack/display/msm/sde_rsc.c b/techpack/display/msm/sde_rsc.c
+index fc07de5..448ff61 100644
+--- a/techpack/display/msm/sde_rsc.c
++++ b/techpack/display/msm/sde_rsc.c
+@@ -23,6 +23,7 @@
+ #include <drm/drm_irq.h>
+ #include "msm_drv.h"
+ #include "sde_rsc_priv.h"
++#include "sde_rsc_hw.h"
+ #include "sde_dbg.h"
+ #include "sde_trace.h"
+ 
+@@ -1691,6 +1692,73 @@ static const struct component_ops sde_rsc_comp_ops = {
+ 	.unbind = sde_rsc_unbind,
+ };
+ 
++static unsigned int r73_rsc_mode2_exit = 1;
++module_param_named(r73_rsc_mode2_exit, r73_rsc_mode2_exit, uint, 0644);
++static u32 r73_rsc_pre_pwr[MAX_RSC_COUNT], r73_rsc_pre_wctl[MAX_RSC_COUNT];
++
++static void r73_rsc_dump(struct sde_rsc_priv *rsc, int index, const char *tag)
++{
++	u32 pwr = dss_reg_r(&rsc->wrapper_io, SDE_RSCC_PWR_CTRL, rsc->debug_mode);
++	u32 wctl = dss_reg_r(&rsc->wrapper_io, SDE_RSCC_WRAPPER_CTRL, rsc->debug_mode);
++
++	pr_warn("R73_RSC%d %s pwr_ctrl=%#x wrap_ctrl=%#x ovr=%#x ovr2=%#x seq_busy=%#x pc=%#x st0=%#x st1=%#x st2=%#x modes_en=%#x solver_ovr=%#x\n",
++		index, tag, pwr, wctl,
++		dss_reg_r(&rsc->wrapper_io, SDE_RSCC_WRAPPER_OVERRIDE_CTRL, rsc->debug_mode),
++		dss_reg_r(&rsc->wrapper_io, SDE_RSCC_WRAPPER_OVERRIDE_CTRL2, rsc->debug_mode),
++		dss_reg_r(&rsc->drv_io, SDE_RSCC_SEQ_BUSY_DRV0, rsc->debug_mode),
++		dss_reg_r(&rsc->drv_io, SDE_RSCC_SEQ_PROGRAM_COUNTER, rsc->debug_mode),
++		dss_reg_r(&rsc->drv_io, SDE_RSCC_SOLVER_STATUS0_DRV0, rsc->debug_mode),
++		dss_reg_r(&rsc->drv_io, SDE_RSCC_SOLVER_STATUS1_DRV0, rsc->debug_mode),
++		dss_reg_r(&rsc->drv_io, SDE_RSCC_SOLVER_STATUS2_DRV0, rsc->debug_mode),
++		dss_reg_r(&rsc->drv_io, SDE_RSC_SOLVER_SOLVER_MODES_ENABLED_DRV0, rsc->debug_mode),
++		dss_reg_r(&rsc->drv_io, SDE_RSCC_SOLVER_OVERRIDE_CTRL_DRV0, rsc->debug_mode));
++	if (index >= 0 && index < MAX_RSC_COUNT && !strcmp(tag, "pre-init")) {
++		r73_rsc_pre_pwr[index] = pwr;
++		r73_rsc_pre_wctl[index] = wctl;
++	}
++}
++
++void r73_rsc_dump_now(const char *tag)
++{
++	struct sde_rsc_priv *rsc = rsc_prv_list[SDE_RSC_INDEX];
++
++	if (!rsc || sde_rsc_resource_enable(rsc))
++		return;
++	r73_rsc_dump(rsc, SDE_RSC_INDEX, tag);
++	sde_rsc_resource_disable(rsc);
++}
++
++/* Called at the end of probe, with the event list initialised and resources off. */
++static void r73_rsc_handoff(struct sde_rsc_priv *rsc, int index)
++{
++	u32 pwr, wctl;
++	bool collapsed;
++	int rc;
++
++	if (sde_rsc_resource_enable(rsc)) {
++		pr_warn("R73_RSC%d handoff: resource enable failed\n", index);
++		return;
++	}
++	r73_rsc_dump(rsc, index, "post-init");
++	pwr = dss_reg_r(&rsc->wrapper_io, SDE_RSCC_PWR_CTRL, rsc->debug_mode);
++	wctl = dss_reg_r(&rsc->wrapper_io, SDE_RSCC_WRAPPER_CTRL, rsc->debug_mode);
++	collapsed = ((pwr | r73_rsc_pre_pwr[index]) & BIT(POWER_CTRL_BIT_12)) ||
++		    ((wctl | r73_rsc_pre_wctl[index]) & BIT(3));
++	if (r73_rsc_mode2_exit == 2 || (r73_rsc_mode2_exit == 1 && collapsed)) {
++		rsc->power_collapse = true;
++		rc = rsc->hw_ops.state_update ?
++			rsc->hw_ops.state_update(rsc, SDE_RSC_CLK_STATE) : -ENODEV;
++		pr_warn("R73_RSC%d handoff mode2 exit rc=%d power_collapse=%d\n",
++			index, rc, rsc->power_collapse);
++		rsc->power_collapse = false;
++		r73_rsc_dump(rsc, index, "after-exit");
++	} else {
++		pr_warn("R73_RSC%d handoff: no mode2 exit (mode=%u collapsed=%d)\n",
++			index, r73_rsc_mode2_exit, collapsed);
++	}
++	sde_rsc_resource_disable(rsc);
++}
++
+ static int sde_rsc_probe(struct platform_device *pdev)
+ {
+ 	int ret;
+@@ -1797,6 +1865,8 @@ static int sde_rsc_probe(struct platform_device *pdev)
+ 		goto sde_rsc_fail;
+ 	}
+ 
++	r73_rsc_dump(rsc, index, "pre-init");
++
+ 	if (sde_rsc_timer_calculate(rsc, NULL, SDE_RSC_IDLE_STATE))
+ 		goto sde_rsc_fail;
+ 
+@@ -1807,6 +1877,7 @@ static int sde_rsc_probe(struct platform_device *pdev)
+ 	mutex_init(&rsc->client_lock);
+ 	init_waitqueue_head(&rsc->rsc_vsync_waitq);
+ 	atomic_set(&rsc->resource_refcount, 0);
++	r73_rsc_handoff(rsc, index);
+ 
+ 	pr_info("sde rsc index:%d probed successfully\n",
+ 				index);
+diff --git a/techpack/display/msm/sde_rsc_hw_v3.c b/techpack/display/msm/sde_rsc_hw_v3.c
+index 5ab985d..48ef9da 100644
+--- a/techpack/display/msm/sde_rsc_hw_v3.c
++++ b/techpack/display/msm/sde_rsc_hw_v3.c
+@@ -5,6 +5,7 @@
+ 
+ #define pr_fmt(fmt)	"[sde_rsc_hw:%s:%d]: " fmt, __func__, __LINE__
+ 
++#include <linux/module.h>
+ #include <linux/kernel.h>
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
+@@ -389,6 +390,9 @@ end:
+ 	return rc;
+ }
+ 
++static unsigned int r73_rsc_no_mode2 = 1;
++module_param_named(r73_rsc_no_mode2, r73_rsc_no_mode2, uint, 0644);
++
+ static int sde_rsc_state_update_v3(struct sde_rsc_priv *rsc,
+ 						enum sde_rsc_state state)
+ {
+@@ -480,6 +484,10 @@ static int sde_rsc_state_update_v3(struct sde_rsc_priv *rsc,
+ 		break;
+ 
+ 	case SDE_RSC_IDLE_STATE:
++		if (r73_rsc_no_mode2) { /* stays in CLK state, solver off */
++			pr_warn_once("R73_RSC mode2 entry refused\n");
++			return -EBUSY;
++		}
+ 		rc = sde_rsc_mode2_entry_v3(rsc);
+ 		if (rc)
+ 			pr_err("power collapse - mode 2 entry failed\n");
+diff --git a/techpack/eva/msm/eva/cvp_fw_load.c b/techpack/eva/msm/eva/cvp_fw_load.c
+index 184b368..aac5c8c 100644
+--- a/techpack/eva/msm/eva/cvp_fw_load.c
++++ b/techpack/eva/msm/eva/cvp_fw_load.c
+@@ -18,6 +18,8 @@
+ 
+ #define MAX_FIRMWARE_NAME_SIZE 128
+ 
++#define R73_CVP(fmt, ...) do { pr_warn("R73_CVP " fmt "\n", ##__VA_ARGS__); msleep(40); } while (0)
++static bool r73_pas_cleared;
+ static int __load_fw_to_memory(struct platform_device *pdev,
+ 		const char *fw_name)
+ {
+@@ -92,6 +94,13 @@ static int __load_fw_to_memory(struct platform_device *pdev,
+ 		goto exit;
+ 	}
+ 
++	if (!r73_pas_cleared) {
++		r73_pas_cleared = true;
++		R73_CVP("pas %d shutdown begin", pas_id);
++		rc = qcom_scm_pas_shutdown(pas_id);
++		R73_CVP("pas shutdown rc=%d", rc);
++	}
++	R73_CVP("mdt_load %s phys=%pa size=%zu", firmware_name, &phys, res_size);
+ 	rc = qcom_mdt_load(&pdev->dev, firmware, firmware_name,
+ 			pas_id, virt, phys, res_size, NULL);
+ 	if (rc) {
+@@ -99,7 +108,9 @@ static int __load_fw_to_memory(struct platform_device *pdev,
+ 				__func__, rc, firmware_name);
+ 		goto exit;
+ 	}
++	R73_CVP("auth_and_reset begin");
+ 	rc = qcom_scm_pas_auth_and_reset(pas_id);
++	R73_CVP("auth_and_reset rc=%d", rc);
+ 	if (rc) {
+ 		dprintk(CVP_ERR, "%s: error %d authenticating \"%s\"\n",
+ 				__func__, rc, firmware_name);
+diff --git a/techpack/eva/msm/eva/cvp_hfi.c b/techpack/eva/msm/eva/cvp_hfi.c
+index b153016..39c7c21 100644
+--- a/techpack/eva/msm/eva/cvp_hfi.c
++++ b/techpack/eva/msm/eva/cvp_hfi.c
+@@ -87,6 +87,7 @@ static bool __is_session_valid(struct iris_hfi_device *device,
+ 		struct cvp_hal_session *session, const char *func);
+ static int __iface_cmdq_write(struct iris_hfi_device *device,
+ 					void *pkt);
++#define R73_CVP(fmt, ...) do { pr_warn("R73_CVP " fmt "\n", ##__VA_ARGS__); msleep(40); } while (0)
+ static int __load_fw(struct iris_hfi_device *device);
+ static int __dev_regspace_mapping(struct iris_hfi_device *device);
+ static int __dev_regspace_unmap(struct iris_hfi_device *device);
+@@ -1462,6 +1463,10 @@ static int __interface_dsp_queues_init(struct iris_hfi_device *dev)
+ 	q_size = ALIGN(QUEUE_SIZE, SZ_1M);
+ 	mem_data = &dev->dsp_iface_q_table.mem_data;
+ 
++	if (!dev->res->mem_cdsp.dev) {
++		pr_err("R73_CVP mem-cdsp device missing\n");
++		return -ENODEV;
++	}
+ 	// Allocate dsp queues from CDSP device memory
+ 	kvaddr = dma_alloc_coherent(dev->res->mem_cdsp.dev, q_size,
+ 				&dma_handle, GFP_KERNEL);
+@@ -1987,7 +1992,9 @@ static int iris_hfi_core_init(void *device)
+ 		dev->cvp_hal_data->register_base);
+ 
+ 
++	R73_CVP("fw loaded");
+ 	rc = __interface_queues_init(dev);
++	R73_CVP("queues rc=%d", rc);
+ 	if (rc) {
+ 		dprintk(CVP_ERR, "failed to init queues\n");
+ 		rc = -ENOMEM;
+@@ -2007,7 +2014,9 @@ static int iris_hfi_core_init(void *device)
+ 		__write_register(dev, CVP_MMAP_ADDR, ipcc_iova);
+ 	}
+ 
++	R73_CVP("boot_firmware begin");
+ 	rc = __boot_firmware(dev);
++	R73_CVP("boot_firmware rc=%d", rc);
+ 	if (rc) {
+ 		dprintk(CVP_ERR, "Failed to start core\n");
+ 		rc = -ENODEV;
+@@ -4122,11 +4131,14 @@ static int __iris_power_on(struct iris_hfi_device *device)
+ 		goto fail_vote_buses;
+ 	}
+ 
++	R73_CVP("buses voted");
+ 	rc = __power_on_controller(device);
++	R73_CVP("controller on rc=%d", rc);
+ 	if (rc)
+ 		goto fail_enable_controller;
+ 
+ 	rc = __power_on_core(device);
++	R73_CVP("core on rc=%d", rc);
+ 	if (rc)
+ 		goto fail_enable_core;
+ 
+@@ -4139,6 +4151,7 @@ static int __iris_power_on(struct iris_hfi_device *device)
+ 		dprintk(CVP_PWR, "Done with scaling\n");
+ 	}
+ 
++	R73_CVP("clocks scaled rc=%d", rc);
+ 	/*Do not access registers before this point!*/
+ 	device->power_enabled = true;
+ 
+@@ -4148,7 +4161,7 @@ static int __iris_power_on(struct iris_hfi_device *device)
+ 	 */
+ 	__set_registers(device);
+ 
+-	dprintk(CVP_CORE, "Done with register set\n");
++	R73_CVP("registers set");
+ 	call_iris_op(device, interrupt_init, device);
+ 	dprintk(CVP_CORE, "Done with interrupt enabling\n");
+ 	device->intr_status = 0;
+diff --git a/techpack/eva/msm/eva/msm_cvp_dsp.c b/techpack/eva/msm/eva/msm_cvp_dsp.c
+index d7ddf55..c52e4c6 100644
+--- a/techpack/eva/msm/eva/msm_cvp_dsp.c
++++ b/techpack/eva/msm/eva/msm_cvp_dsp.c
+@@ -2022,6 +2022,14 @@ wait_dsp:
+ 
+ 	if (me->state == DSP_PROBED) {
+ 		cvp_dsp_send_hfi_queue();
++		mutex_lock(&me->rx_lock);
++		if (me->state == DSP_PROBED &&
++		    me->pending_dsp2cpu_cmd.type != CVP_INVALID_RPMSG_TYPE) {
++			pr_warn("R73_CVP dsp cmd %d dropped: core not booted\n",
++				me->pending_dsp2cpu_cmd.type);
++			me->pending_dsp2cpu_cmd.type = CVP_INVALID_RPMSG_TYPE;
++		}
++		mutex_unlock(&me->rx_lock);
+ 		goto wait_dsp;
+ 	}
+ 
+diff --git a/techpack/eva/msm/eva/msm_cvp_res_parse.c b/techpack/eva/msm/eva/msm_cvp_res_parse.c
+index f90ed83..0ec1b29 100644
+--- a/techpack/eva/msm/eva/msm_cvp_res_parse.c
++++ b/techpack/eva/msm/eva/msm_cvp_res_parse.c
+@@ -489,7 +489,10 @@ static int msm_cvp_populate_mem_cdsp(struct device *dev,
+ 			dprintk(CVP_ERR,
+ 				"Failed to initialize reserved mem, ret %d\n",
+ 				ret);
+-			return ret;
++			ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++			pr_warn("R73_CVP mem-cdsp uses the default CMA pool, mask rc=%d\n", ret);
++			if (ret)
++				return ret;
+ 		}
+ 	}
+ 	res->mem_cdsp.dev = dev;
+diff --git a/techpack/video/driver/vidc/src/msm_vidc_memory.c b/techpack/video/driver/vidc/src/msm_vidc_memory.c
+index 4158254..353e842 100644
+--- a/techpack/video/driver/vidc/src/msm_vidc_memory.c
++++ b/techpack/video/driver/vidc/src/msm_vidc_memory.c
+@@ -10,7 +10,7 @@
+ #include <linux/qcom-dma-mapping.h>
+ #include <linux/mem-buf.h>
+ #include <soc/qcom/secure_buffer.h>
+-#include <../drivers/dma-buf/heaps/qcom_sg_ops.h>
++#include "../drivers/dma-buf/heaps/qcom_sg_ops.h"
+ #include "msm_vidc_memory.h"
+ #include "msm_vidc_debug.h"
+ #include "msm_vidc_internal.h"

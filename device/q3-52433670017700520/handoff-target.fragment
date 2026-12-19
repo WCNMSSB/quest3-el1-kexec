@@ -1,0 +1,55 @@
+# Eureka (Quest 3, 52433670017700520) warm-kexec handoff target fragment.
+#
+# Mirrors H2Omeow R73's proven-working config (tools/quest3s/r73-local.config),
+# adapted onto the eureka stock .config. It is applied on top of the stock
+# config AFTER the patches/wcnmssb-handoff/ series (which provides the
+# KERNEL_VA_BITS=39 hybrid, quest_handoff, rpmh warm-handoff, etc.).
+#
+# Deliberately does NOT force SPMI_MSM_PMIC_ARB / NVMEM_SPMI_SDAM builtin:
+# R73 keeps them =m. Building the clock/regulator/interconnect providers in
+# breaks the vmlinux link against vendor helper symbols. Only QCOM_RPMH and
+# QCOM_COMMAND_DB are forced builtin, matching R73.
+
+# User VA48 with kernel mappings pinned at VA39 (patch 0001 hardcodes
+# #define KERNEL_VA_BITS 39; there is no CONFIG_ARM64_KERNEL_VA_BITS symbol).
+CONFIG_ARM64_VA_BITS_48=y
+# CONFIG_ARM64_VA_BITS_39 is not set
+CONFIG_PGTABLE_LEVELS=4
+
+# Thin LTO (full LTO + the handoff churn is very slow / OOM-prone on CI).
+CONFIG_LTO_CLANG_THIN=y
+# CONFIG_LTO_CLANG_FULL is not set
+
+# Stock vendor modules are built elsewhere and must still load after kexec;
+# patch 0002 already neutralises CRC/vermagic, this keeps CFI non-fatal and
+# lets force-load through.
+CONFIG_CFI_PERMISSIVE=y
+CONFIG_MODULE_FORCE_LOAD=y
+
+# Userspace /dev before init; MOUNT left off to match R73.
+CONFIG_DEVTMPFS=y
+# CONFIG_DEVTMPFS_MOUNT is not set
+
+# Keep the image small and the build fast.
+# CONFIG_DEBUG_INFO is not set
+# CONFIG_DEBUG_INFO_BTF is not set
+
+# Deterministic LOCALVERSION (overridden by the workflow input).
+# CONFIG_LOCALVERSION_AUTO is not set
+
+# RPMh / command-db builtin (needed early, before modules; matches R73).
+CONFIG_QCOM_RPMH=y
+CONFIG_QCOM_COMMAND_DB=y
+
+# Compressed firmware blobs (R73 enables this).
+CONFIG_FW_LOADER_COMPRESS=y
+
+# Early breadcrumbs: keep pstore console/pmsg/ram builtin so a failed
+# handoff leaves a record even when SDAM slot 5 stays zeroed.
+CONFIG_PSTORE=y
+CONFIG_PSTORE_RAM=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+
+# Diagnostic deadman/banner driver added by patch 0003.
+CONFIG_QUEST_HANDOFF=y

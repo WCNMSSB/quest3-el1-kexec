@@ -1,0 +1,663 @@
+From 9d4e47ad029b21a5a870f02f23b066fb66e761ed Mon Sep 17 00:00:00 2001
+From: Quest3 Handoff Port <port@localhost>
+Date: Sat, 19 Dec 2026 17:05:30 +0800
+Subject: [PATCH 8/8] quest3: clang build fixes carried by R73 (warnings,
+ qcacld in-tree path)
+
+---
+ drivers/block/mtip32xx/mtip32xx.c                  |  2 +-
+ drivers/input/touchscreen/st/fts_lib/ftsFlash.c    |  2 +-
+ drivers/input/touchscreen/st/fts_lib/ftsTest.c     |  2 +-
+ drivers/scsi/pcmcia/nsp_cs.c                       |  2 +-
+ .../target_if/green_ap/src/target_if_green_ap.c    |  2 +-
+ .../dispatcher/src/wlan_mgmt_txrx_rx_reo_tgt_api.c |  2 +-
+ .../green_ap/dispatcher/src/wlan_green_ap_api.c    |  2 +-
+ .../dispatcher/src/wlan_green_ap_ucfg_api.c        |  2 +-
+ .../dispatcher/src/wlan_reg_services_api.c         |  8 ++++----
+ .../regulatory/dispatcher/src/wlan_reg_tgt_api.c   | 12 ++++++------
+ .../regulatory/dispatcher/src/wlan_reg_ucfg_api.c  | 14 +++++++-------
+ .../umac/scan/dispatcher/src/wlan_scan_tgt_api.c   |  2 +-
+ .../umac/scan/dispatcher/src/wlan_scan_utils_api.c |  4 ++--
+ drivers/staging/qcacld-3.0/Kbuild                  |  8 ++++----
+ .../mlme/core/src/wlan_mlme_vdev_mgr_interface.c   |  4 ++--
+ .../components/mlme/dispatcher/src/wlan_mlme_api.c |  2 +-
+ .../connection_mgr/src/target_if_cm_roam_event.c   |  2 +-
+ .../dispatcher/src/wlan_cm_roam_api.c              |  4 ++--
+ .../umac/mlme/mlo_mgr/inc/wlan_mlo_mgr_roam.h      |  2 +-
+ .../umac/mlme/mlo_mgr/src/wlan_mlo_mgr_roam.c      |  2 +-
+ .../mac/src/pe/lim/lim_process_sme_req_messages.c  |  2 +-
+ .../mac/src/pe/lim/lim_send_sme_rsp_messages.c     |  2 +-
+ .../mac/src/pe/lim/lim_send_sme_rsp_messages.h     |  2 +-
+ .../qcacld-3.0/core/sme/src/common/sme_api.c       |  2 +-
+ .../qcacld-3.0/core/sme/src/csr/csr_api_roam.c     |  2 +-
+ .../staging/qcacld-3.0/core/sme/src/csr/csr_util.c |  2 +-
+ .../staging/qcacld-3.0/core/sme/src/rrm/sme_rrm.c  |  2 +-
+ .../staging/qcacld-3.0/core/wma/src/wma_dev_if.c   |  2 +-
+ drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c |  2 +-
+ .../qcacld-3.0/core/wma/src/wma_scan_roam.c        |  2 +-
+ .../staging/qcacld-3.0/core/wma/src/wma_utils.c    |  2 +-
+ drivers/thermal/thermal_core.c                     |  2 +-
+ include/trace/events/trace_msm_pil_event.h         |  2 +-
+ include/trace/events/trace_msm_ssr_event.h         |  2 +-
+ include/trace/hooks/binder.h                       |  4 ++--
+ include/trace/hooks/block.h                        |  4 ++--
+ include/trace/hooks/logbuf.h                       |  2 +-
+ include/trace/hooks/mm.h                           |  2 +-
+ include/trace/hooks/mmc_core.h                     |  2 +-
+ include/trace/hooks/typec.h                        |  2 +-
+ include/trace/hooks/ufshcd.h                       |  2 +-
+ techpack/camera/Kbuild                             |  1 +
+ techpack/eva/msm/Kbuild                            |  1 +
+ 43 files changed, 65 insertions(+), 63 deletions(-)
+
+diff --git a/drivers/block/mtip32xx/mtip32xx.c b/drivers/block/mtip32xx/mtip32xx.c
+index 153e2cd..97c2ff9 100644
+--- a/drivers/block/mtip32xx/mtip32xx.c
++++ b/drivers/block/mtip32xx/mtip32xx.c
+@@ -26,7 +26,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/idr.h>
+ #include <linux/kthread.h>
+-#include <../drivers/ata/ahci.h>
++#include "../drivers/ata/ahci.h"
+ #include <linux/export.h>
+ #include <linux/debugfs.h>
+ #include <linux/prefetch.h>
+diff --git a/drivers/input/touchscreen/st/fts_lib/ftsFlash.c b/drivers/input/touchscreen/st/fts_lib/ftsFlash.c
+index 9fc3926..926dbcd 100644
+--- a/drivers/input/touchscreen/st/fts_lib/ftsFlash.c
++++ b/drivers/input/touchscreen/st/fts_lib/ftsFlash.c
+@@ -72,7 +72,7 @@
+ #include "../fts.h"//needed for including the define FW_H_FILE
+ 
+ #ifdef FW_H_FILE
+-#include <../fts_fw.h>
++#include "../fts_fw.h"
+ #define LOAD_FW_FROM 1
+ #else
+ #define LOAD_FW_FROM 0
+diff --git a/drivers/input/touchscreen/st/fts_lib/ftsTest.c b/drivers/input/touchscreen/st/fts_lib/ftsTest.c
+index baa0772..01f7060 100644
+--- a/drivers/input/touchscreen/st/fts_lib/ftsTest.c
++++ b/drivers/input/touchscreen/st/fts_lib/ftsTest.c
+@@ -73,7 +73,7 @@
+ #include "../fts.h"
+ 
+ #ifdef LIMITS_H_FILE
+-#include <../fts_limits.h>
++#include "../fts_limits.h"
+ #endif
+ 
+ static char tag[8] = "[ FTS ]\0";
+diff --git a/drivers/scsi/pcmcia/nsp_cs.c b/drivers/scsi/pcmcia/nsp_cs.c
+index bc5a623..a41555a 100644
+--- a/drivers/scsi/pcmcia/nsp_cs.c
++++ b/drivers/scsi/pcmcia/nsp_cs.c
+@@ -41,7 +41,7 @@
+ #include <asm/io.h>
+ #include <asm/irq.h>
+ 
+-#include <../drivers/scsi/scsi.h>
++#include "../drivers/scsi/scsi.h"
+ #include <scsi/scsi_host.h>
+ 
+ #include <scsi/scsi.h>
+diff --git a/drivers/staging/qca-wifi-host-cmn/target_if/green_ap/src/target_if_green_ap.c b/drivers/staging/qca-wifi-host-cmn/target_if/green_ap/src/target_if_green_ap.c
+index be19ebe..b0aa6d2 100644
+--- a/drivers/staging/qca-wifi-host-cmn/target_if/green_ap/src/target_if_green_ap.c
++++ b/drivers/staging/qca-wifi-host-cmn/target_if/green_ap/src/target_if_green_ap.c
+@@ -23,7 +23,7 @@
+ 
+ #include <target_if_green_ap.h>
+ #include <wlan_green_ap_api.h>
+-#include <../../core/src/wlan_green_ap_main_i.h>
++#include "../../core/src/wlan_green_ap_main_i.h"
+ #include <target_if.h>
+ #include <wmi_unified_api.h>
+ 
+diff --git a/drivers/staging/qca-wifi-host-cmn/umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_rx_reo_tgt_api.c b/drivers/staging/qca-wifi-host-cmn/umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_rx_reo_tgt_api.c
+index 420594a..80f090c 100644
+--- a/drivers/staging/qca-wifi-host-cmn/umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_rx_reo_tgt_api.c
++++ b/drivers/staging/qca-wifi-host-cmn/umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_rx_reo_tgt_api.c
+@@ -23,7 +23,7 @@
+ #include <wlan_mgmt_txrx_rx_reo_tgt_api.h>
+ #include <wlan_mlo_mgr_cmn.h>
+ #include "../../core/src/wlan_mgmt_txrx_rx_reo_i.h"
+-#include <../../core/src/wlan_mgmt_txrx_main_i.h>
++#include "../../core/src/wlan_mgmt_txrx_main_i.h"
+ 
+ QDF_STATUS
+ tgt_mgmt_rx_reo_get_num_active_hw_links(struct wlan_objmgr_psoc *psoc,
+diff --git a/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_api.c b/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_api.c
+index 5900563..29ffdcf 100644
+--- a/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_api.c
++++ b/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_api.c
+@@ -21,7 +21,7 @@
+  * DOC: This file contains green ap north bound interface definitions
+  */
+ #include <wlan_green_ap_api.h>
+-#include <../../core/src/wlan_green_ap_main_i.h>
++#include "../../core/src/wlan_green_ap_main_i.h"
+ #include <wlan_objmgr_global_obj.h>
+ #include "cfg_green_ap_params.h"
+ #include "cfg_ucfg_api.h"
+diff --git a/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_ucfg_api.c b/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_ucfg_api.c
+index 606ad62..45718e6 100644
+--- a/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_ucfg_api.c
++++ b/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_ucfg_api.c
+@@ -23,7 +23,7 @@
+ 
+ #include <qdf_status.h>
+ #include <wlan_green_ap_ucfg_api.h>
+-#include <../../core/src/wlan_green_ap_main_i.h>
++#include "../../core/src/wlan_green_ap_main_i.h"
+ 
+ QDF_STATUS ucfg_green_ap_enable_egap(struct wlan_objmgr_pdev *pdev)
+ {
+diff --git a/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_services_api.c b/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_services_api.c
+index ff0b5b4..6ba2427 100644
+--- a/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_services_api.c
++++ b/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_services_api.c
+@@ -37,10 +37,10 @@
+ #include "../../core/src/reg_services_common.h"
+ #include "../../core/src/reg_db.h"
+ #include "../../core/src/reg_db_parser.h"
+-#include <../../core/src/reg_build_chan_list.h>
+-#include <../../core/src/reg_opclass.h>
+-#include <../../core/src/reg_callbacks.h>
+-#include <../../core/src/reg_offload_11d_scan.h>
++#include "../../core/src/reg_build_chan_list.h"
++#include "../../core/src/reg_opclass.h"
++#include "../../core/src/reg_callbacks.h"
++#include "../../core/src/reg_offload_11d_scan.h"
+ #include <wlan_objmgr_global_obj.h>
+ 
+ /**
+diff --git a/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_tgt_api.c b/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_tgt_api.c
+index 9644e1b..40fd97f 100644
+--- a/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_tgt_api.c
++++ b/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_tgt_api.c
+@@ -29,12 +29,12 @@
+ #include <reg_services_public_struct.h>
+ #include <wlan_reg_tgt_api.h>
+ #include <wlan_objmgr_psoc_obj.h>
+-#include <../../core/src/reg_priv_objs.h>
+-#include <../../core/src/reg_utils.h>
+-#include <../../core/src/reg_services_common.h>
+-#include <../../core/src/reg_lte.h>
+-#include <../../core/src/reg_build_chan_list.h>
+-#include <../../core/src/reg_offload_11d_scan.h>
++#include "../../core/src/reg_priv_objs.h"
++#include "../../core/src/reg_utils.h"
++#include "../../core/src/reg_services_common.h"
++#include "../../core/src/reg_lte.h"
++#include "../../core/src/reg_build_chan_list.h"
++#include "../../core/src/reg_offload_11d_scan.h"
+ 
+ QDF_STATUS tgt_reg_process_master_chan_list(struct cur_regulatory_info
+ 					    *reg_info)
+diff --git a/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_ucfg_api.c b/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_ucfg_api.c
+index 244b293..d71bf43 100644
+--- a/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_ucfg_api.c
++++ b/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_ucfg_api.c
+@@ -25,13 +25,13 @@
+ #include <wlan_objmgr_vdev_obj.h>
+ #include <wlan_reg_ucfg_api.h>
+ #include <wlan_objmgr_psoc_obj.h>
+-#include <../../core/src/reg_priv_objs.h>
+-#include <../../core/src/reg_utils.h>
+-#include <../../core/src/reg_services_common.h>
+-#include <../../core/src/reg_lte.h>
+-#include <../../core/src/reg_offload_11d_scan.h>
+-#include <../../core/src/reg_build_chan_list.h>
+-#include <../../core/src/reg_callbacks.h>
++#include "../../core/src/reg_priv_objs.h"
++#include "../../core/src/reg_utils.h"
++#include "../../core/src/reg_services_common.h"
++#include "../../core/src/reg_lte.h"
++#include "../../core/src/reg_offload_11d_scan.h"
++#include "../../core/src/reg_build_chan_list.h"
++#include "../../core/src/reg_callbacks.h"
+ #include <qdf_module.h>
+ 
+ QDF_STATUS ucfg_reg_register_event_handler(uint8_t vdev_id, reg_event_cb cb,
+diff --git a/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_tgt_api.c b/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_tgt_api.c
+index a4cc8b3..9ffd89d 100644
+--- a/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_tgt_api.c
++++ b/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_tgt_api.c
+@@ -31,7 +31,7 @@
+ #include <wlan_objmgr_psoc_obj.h>
+ #include <wlan_objmgr_pdev_obj.h>
+ #include <wlan_objmgr_vdev_obj.h>
+-#include <../../core/src/wlan_scan_manager.h>
++#include "../../core/src/wlan_scan_manager.h"
+ 
+ static inline struct wlan_lmac_if_scan_tx_ops *
+ wlan_psoc_get_scan_txops(struct wlan_objmgr_psoc *psoc)
+diff --git a/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_utils_api.c b/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_utils_api.c
+index 5bed168..3e6ce69 100644
+--- a/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_utils_api.c
++++ b/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_utils_api.c
+@@ -24,8 +24,8 @@
+ #include <wlan_cmn.h>
+ #include <wlan_scan_ucfg_api.h>
+ #include <wlan_scan_utils_api.h>
+-#include <../../core/src/wlan_scan_cache_db.h>
+-#include <../../core/src/wlan_scan_main.h>
++#include "../../core/src/wlan_scan_cache_db.h"
++#include "../../core/src/wlan_scan_main.h"
+ #include <wlan_reg_services_api.h>
+ #if defined(WLAN_SAE_SINGLE_PMK) && defined(WLAN_FEATURE_ROAM_OFFLOAD)
+ #include <wlan_mlme_api.h>
+diff --git a/drivers/staging/qcacld-3.0/Kbuild b/drivers/staging/qcacld-3.0/Kbuild
+index dd73c30..fa45076 100644
+--- a/drivers/staging/qcacld-3.0/Kbuild
++++ b/drivers/staging/qcacld-3.0/Kbuild
+@@ -1,7 +1,7 @@
+-# Redirect root path through a symlink to avoid command line overflows
++# Use the in-tree path directly.  The historical /tmp/qcacld-3.0 symlink is
++# not safe: if that path already exists as a directory, ln -nsf creates a
++# symlink *inside* it and the configs/*_defconfig include cannot be resolved.
+ PATCH_LONG_PATH := $(srctree)/drivers/staging/qcacld-3.0
+-PATCH_SHORT_PATH := /tmp/qcacld-3.0
+-PATCH_SYMLINK := $(shell ln -nsf $(PATCH_LONG_PATH) $(PATCH_SHORT_PATH))
+ 
+ # We can build either as part of a standalone Kernel build or as
+ # an external module.  Determine which mechanism is being used
+@@ -15,7 +15,7 @@ ifeq ($(KERNEL_BUILD), y)
+ 	# These are provided in external module based builds
+ 	# Need to explicitly define for Kernel-based builds
+ 	MODNAME := wlan
+-	WLAN_ROOT := $(PATCH_SHORT_PATH)
++	WLAN_ROOT := $(PATCH_LONG_PATH)
+ 	WLAN_COMMON_ROOT := cmn
+ 	WLAN_COMMON_INC := $(WLAN_ROOT)/$(WLAN_COMMON_ROOT)
+ 	WLAN_FW_API := $(WLAN_ROOT)/../fw-api/
+diff --git a/drivers/staging/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c b/drivers/staging/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c
+index 65f99ac..307b502 100644
+--- a/drivers/staging/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c
++++ b/drivers/staging/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c
+@@ -27,12 +27,12 @@
+ #include "wma.h"
+ #include "lim_types.h"
+ #include <include/wlan_mlme_cmn.h>
+-#include <../../core/src/vdev_mgr_ops.h>
++#include "../../core/src/vdev_mgr_ops.h"
+ #include "wlan_psoc_mlme_api.h"
+ #include "target_if_cm_roam_offload.h"
+ #include "wlan_crypto_global_api.h"
+ #include "target_if_wfa_testcmd.h"
+-#include <../../core/src/wlan_cm_vdev_api.h>
++#include "../../core/src/wlan_cm_vdev_api.h"
+ #include "csr_api.h"
+ #include <cm_utf.h>
+ #include "target_if_cm_roam_event.h"
+diff --git a/drivers/staging/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c b/drivers/staging/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
+index 21adacb..be0baa2 100644
+--- a/drivers/staging/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
++++ b/drivers/staging/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
+@@ -31,7 +31,7 @@
+ #include "wlan_utility.h"
+ #include "wlan_policy_mgr_ucfg.h"
+ #include "wlan_vdev_mgr_utils_api.h"
+-#include <../../core/src/wlan_cm_vdev_api.h>
++#include "../../core/src/wlan_cm_vdev_api.h"
+ #include "wlan_psoc_mlme_api.h"
+ #include "wlan_action_oui_main.h"
+ #include "target_if.h"
+diff --git a/drivers/staging/qcacld-3.0/components/target_if/connection_mgr/src/target_if_cm_roam_event.c b/drivers/staging/qcacld-3.0/components/target_if/connection_mgr/src/target_if_cm_roam_event.c
+index aff0f7b..61c9194 100644
+--- a/drivers/staging/qcacld-3.0/components/target_if/connection_mgr/src/target_if_cm_roam_event.c
++++ b/drivers/staging/qcacld-3.0/components/target_if/connection_mgr/src/target_if_cm_roam_event.c
+@@ -28,7 +28,7 @@
+ #include "target_if_cm_roam_event.h"
+ #include "wlan_psoc_mlme_api.h"
+ #include "wlan_mlme_main.h"
+-#include <../../core/src/wlan_cm_roam_i.h>
++#include "../../core/src/wlan_cm_roam_i.h"
+ #include "wlan_cm_roam_api.h"
+ #include "target_if_cm_roam_offload.h"
+ #include <target_if_vdev_mgr_rx_ops.h>
+diff --git a/drivers/staging/qcacld-3.0/components/umac/mlme/connection_mgr/dispatcher/src/wlan_cm_roam_api.c b/drivers/staging/qcacld-3.0/components/umac/mlme/connection_mgr/dispatcher/src/wlan_cm_roam_api.c
+index f1d5bde..0c889ed 100644
+--- a/drivers/staging/qcacld-3.0/components/umac/mlme/connection_mgr/dispatcher/src/wlan_cm_roam_api.c
++++ b/drivers/staging/qcacld-3.0/components/umac/mlme/connection_mgr/dispatcher/src/wlan_cm_roam_api.c
+@@ -26,13 +26,13 @@
+ #include "wlan_mlme_main.h"
+ #include "wlan_policy_mgr_api.h"
+ #include <wmi_unified_priv.h>
+-#include <../../core/src/wlan_cm_vdev_api.h>
++#include "../../core/src/wlan_cm_vdev_api.h"
+ #include "wlan_crypto_global_api.h"
+ #include <wlan_cm_api.h>
+ #include "connection_mgr/core/src/wlan_cm_roam.h"
+ #include "wlan_cm_roam_api.h"
+ #include "wlan_dlm_api.h"
+-#include <../../core/src/wlan_cm_roam_i.h>
++#include "../../core/src/wlan_cm_roam_i.h"
+ #include "wlan_reg_ucfg_api.h"
+ #include "wlan_connectivity_logging.h"
+ #include "target_if.h"
+diff --git a/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/inc/wlan_mlo_mgr_roam.h b/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/inc/wlan_mlo_mgr_roam.h
+index a766dd6..493b255 100644
+--- a/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/inc/wlan_mlo_mgr_roam.h
++++ b/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/inc/wlan_mlo_mgr_roam.h
+@@ -23,7 +23,7 @@
+ #include <wlan_mlo_mgr_cmn.h>
+ #include <wlan_mlo_mgr_public_structs.h>
+ #include <wlan_cm_roam_public_struct.h>
+-#include <../../core/src/wlan_cm_roam_i.h>
++#include "../../core/src/wlan_cm_roam_i.h"
+ 
+ #ifdef WLAN_FEATURE_11BE_MLO
+ 
+diff --git a/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/src/wlan_mlo_mgr_roam.c b/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/src/wlan_mlo_mgr_roam.c
+index 016370d..8181fd7 100644
+--- a/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/src/wlan_mlo_mgr_roam.c
++++ b/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/src/wlan_mlo_mgr_roam.c
+@@ -25,7 +25,7 @@
+ #include "wlan_mlo_mgr_roam.h"
+ #include "wlan_mlo_mgr_public_structs.h"
+ #include "wlan_mlo_mgr_sta.h"
+-#include <../../core/src/wlan_cm_roam_i.h>
++#include "../../core/src/wlan_cm_roam_i.h"
+ #include "wlan_cm_roam_api.h"
+ #include "wlan_mlme_vdev_mgr_interface.h"
+ #include <include/wlan_mlme_cmn.h>
+diff --git a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_process_sme_req_messages.c b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_process_sme_req_messages.c
+index 74452a0..02ee049 100644
+--- a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_process_sme_req_messages.c
++++ b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_process_sme_req_messages.c
+@@ -57,7 +57,7 @@
+ #include <wlan_crypto_global_api.h>
+ #include "../../core/src/vdev_mgr_ops.h"
+ #include "wma.h"
+-#include <../../core/src/wlan_cm_vdev_api.h>
++#include "../../core/src/wlan_cm_vdev_api.h"
+ #include "wlan_action_oui_main.h"
+ #include <wlan_cm_api.h>
+ #include <wlan_mlme_api.h>
+diff --git a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.c b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.c
+index b83ecea..636201a 100644
+--- a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.c
++++ b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.c
+@@ -55,7 +55,7 @@
+ #include "wlan_tdls_tgt_api.h"
+ #include "lim_process_fils.h"
+ #include "wma.h"
+-#include <../../core/src/wlan_cm_vdev_api.h>
++#include "../../core/src/wlan_cm_vdev_api.h"
+ #include <wlan_mlo_mgr_sta.h>
+ #include <spatial_reuse_api.h>
+ 
+diff --git a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.h b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.h
+index 8fc3e65..02edb70 100644
+--- a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.h
++++ b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.h
+@@ -34,7 +34,7 @@
+ #include "sir_common.h"
+ #include "sir_api.h"
+ #include "sir_mac_prot_def.h"
+-#include <../../core/src/wlan_cm_vdev_api.h>
++#include "../../core/src/wlan_cm_vdev_api.h"
+ 
+ /* Functions for sending responses up the stack */
+ 
+diff --git a/drivers/staging/qcacld-3.0/core/sme/src/common/sme_api.c b/drivers/staging/qcacld-3.0/core/sme/src/common/sme_api.c
+index ff07d58..f7a1abc 100644
+--- a/drivers/staging/qcacld-3.0/core/sme/src/common/sme_api.c
++++ b/drivers/staging/qcacld-3.0/core/sme/src/common/sme_api.c
+@@ -74,7 +74,7 @@
+ #include "wlan_mlme_twt_api.h"
+ #include "wlan_mlme_twt_ucfg_api.h"
+ #include "parser_api.h"
+-#include <../../core/src/wlan_cm_vdev_api.h>
++#include "../../core/src/wlan_cm_vdev_api.h"
+ #include <wlan_mlme_twt_api.h>
+ #include "wlan_cm_roam_ucfg_api.h"
+ #include <cm_utf.h>
+diff --git a/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_api_roam.c b/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_api_roam.c
+index d5b6109..c784ddc 100644
+--- a/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_api_roam.c
++++ b/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_api_roam.c
+@@ -69,7 +69,7 @@
+ #include "wlan_p2p_cfg_api.h"
+ #include "cfg_nan_api.h"
+ #include "nan_ucfg_api.h"
+-#include <../../core/src/wlan_cm_vdev_api.h>
++#include "../../core/src/wlan_cm_vdev_api.h"
+ #include "wlan_reg_ucfg_api.h"
+ 
+ #include <ol_defines.h>
+diff --git a/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_util.c b/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_util.c
+index d02263a..30eb4e9 100644
+--- a/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_util.c
++++ b/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_util.c
+@@ -35,7 +35,7 @@
+ #include "wlan_reg_services_api.h"
+ #include "wlan_crypto_global_api.h"
+ #include "wlan_cm_roam_api.h"
+-#include <../../core/src/wlan_cm_vdev_api.h>
++#include "../../core/src/wlan_cm_vdev_api.h"
+ #include <wlan_mlo_mgr_public_structs.h>
+ #include "wlan_objmgr_vdev_obj.h"
+ 
+diff --git a/drivers/staging/qcacld-3.0/core/sme/src/rrm/sme_rrm.c b/drivers/staging/qcacld-3.0/core/sme/src/rrm/sme_rrm.c
+index 420ea93..24d261b 100644
+--- a/drivers/staging/qcacld-3.0/core/sme/src/rrm/sme_rrm.c
++++ b/drivers/staging/qcacld-3.0/core/sme/src/rrm/sme_rrm.c
+@@ -39,7 +39,7 @@
+ #include <wlan_scan_utils_api.h>
+ #include <wlan_reg_services_api.h>
+ #include <wlan_utility.h>
+-#include <../../core/src/wlan_cm_vdev_api.h>
++#include "../../core/src/wlan_cm_vdev_api.h"
+ #include "rrm_api.h"
+ 
+ /* Roam score for a neighbor AP will be calculated based on the below
+diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_dev_if.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_dev_if.c
+index 175e461..857d259 100644
+--- a/drivers/staging/qcacld-3.0/core/wma/src/wma_dev_if.c
++++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_dev_if.c
+@@ -94,7 +94,7 @@
+ #include <wlan_cp_stats_mc_ucfg_api.h>
+ #include "wmi_unified_vdev_api.h"
+ #include <wlan_cm_api.h>
+-#include <../../core/src/wlan_cm_vdev_api.h>
++#include "../../core/src/wlan_cm_vdev_api.h"
+ #include "wlan_nan_api.h"
+ #include "wlan_mlo_mgr_peer.h"
+ #include "wifi_pos_api.h"
+diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c
+index 5bb1540..5cdca86 100644
+--- a/drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c
++++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c
+@@ -80,7 +80,7 @@
+ #include "wmi_unified_bcn_api.h"
+ #include <wlan_crypto_global_api.h>
+ #include <wlan_mlme_main.h>
+-#include <../../core/src/vdev_mgr_ops.h>
++#include "../../core/src/vdev_mgr_ops.h"
+ #include "wlan_pkt_capture_ucfg_api.h"
+ 
+ #if defined(CONNECTIVITY_PKTLOG) || !defined(REMOVE_PKT_LOG)
+diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_scan_roam.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_scan_roam.c
+index 285ff31..5c86416 100644
+--- a/drivers/staging/qcacld-3.0/core/wma/src/wma_scan_roam.c
++++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_scan_roam.c
+@@ -87,7 +87,7 @@
+ #ifdef FEATURE_WLAN_DIAG_SUPPORT    /* FEATURE_WLAN_DIAG_SUPPORT */
+ #include "host_diag_core_log.h"
+ #endif /* FEATURE_WLAN_DIAG_SUPPORT */
+-#include <../../core/src/wlan_cm_roam_i.h>
++#include "../../core/src/wlan_cm_roam_i.h"
+ #include "wlan_cm_roam_api.h"
+ #include "wlan_mlo_mgr_roam.h"
+ #include "lim_mlo.h"
+diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_utils.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_utils.c
+index 113005a..0dfc31c 100644
+--- a/drivers/staging/qcacld-3.0/core/wma/src/wma_utils.c
++++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_utils.c
+@@ -64,7 +64,7 @@
+ #include <wlan_mlme_main.h>
+ #include "host_diag_core_log.h"
+ #include <wlan_mlme_api.h>
+-#include <../../core/src/vdev_mgr_ops.h>
++#include "../../core/src/vdev_mgr_ops.h"
+ #include "cdp_txrx_misc.h"
+ #include <cdp_txrx_host_stats.h>
+ #include "wlan_mlme_ucfg_api.h"
+diff --git a/drivers/thermal/thermal_core.c b/drivers/thermal/thermal_core.c
+index 0054bc9..fd4a9e3 100644
+--- a/drivers/thermal/thermal_core.c
++++ b/drivers/thermal/thermal_core.c
+@@ -21,7 +21,7 @@
+ #include <linux/of.h>
+ #include <linux/suspend.h>
+ #include <linux/kobject.h>
+-#include <../base/base.h>
++#include "../base/base.h"
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/thermal.h>
+diff --git a/include/trace/events/trace_msm_pil_event.h b/include/trace/events/trace_msm_pil_event.h
+index 24b4b1c..0a27f02 100644
+--- a/include/trace/events/trace_msm_pil_event.h
++++ b/include/trace/events/trace_msm_pil_event.h
+@@ -10,7 +10,7 @@
+ #define _TRACE_MSM_PIL_EVENT_H_
+ 
+ #include <linux/tracepoint.h>
+-#include <../drivers/soc/qcom/peripheral-loader.h>
++#include "../drivers/soc/qcom/peripheral-loader.h"
+ 
+ TRACE_EVENT(pil_event,
+ 
+diff --git a/include/trace/events/trace_msm_ssr_event.h b/include/trace/events/trace_msm_ssr_event.h
+index b1c1f97..e3c76e1 100644
+--- a/include/trace/events/trace_msm_ssr_event.h
++++ b/include/trace/events/trace_msm_ssr_event.h
+@@ -10,7 +10,7 @@
+ #define _TRACE_MSM_SSR_EVENT_H_
+ 
+ #include <linux/tracepoint.h>
+-#include <../drivers/soc/qcom/peripheral-loader.h>
++#include "../drivers/soc/qcom/peripheral-loader.h"
+ 
+ TRACE_EVENT(pil_notif,
+ 
+diff --git a/include/trace/hooks/binder.h b/include/trace/hooks/binder.h
+index 2349176..01a229c 100644
+--- a/include/trace/hooks/binder.h
++++ b/include/trace/hooks/binder.h
+@@ -21,9 +21,9 @@ struct binder_work;
+ struct binder_buffer;
+ #else
+ /* struct binder_alloc */
+-#include <../drivers/android/binder_alloc.h>
++#include "../drivers/android/binder_alloc.h"
+ /* struct binder_proc, struct binder_thread, struct binder_transaction */
+-#include <../drivers/android/binder_internal.h>
++#include "../drivers/android/binder_internal.h"
+ #endif
+ 
+ #ifdef __GENKSYMS__
+diff --git a/include/trace/hooks/block.h b/include/trace/hooks/block.h
+index 9126e6c..dbc02b0 100644
+--- a/include/trace/hooks/block.h
++++ b/include/trace/hooks/block.h
+@@ -17,9 +17,9 @@ struct blk_mq_tag_set;
+ struct blk_mq_hw_ctx;
+ #else
+ /* struct blk_mq_tags */
+-#include <../block/blk-mq-tag.h>
++#include "../block/blk-mq-tag.h"
+ /* struct blk_mq_alloc_data */
+-#include <../block/blk-mq.h>
++#include "../block/blk-mq.h"
+ /* struct blk_mq_tag_set struct blk_mq_hw_ctx*/
+ #include <linux/blk-mq.h>
+ #endif /* __GENKSYMS__ */
+diff --git a/include/trace/hooks/logbuf.h b/include/trace/hooks/logbuf.h
+index 3794192..8d0cff4 100644
+--- a/include/trace/hooks/logbuf.h
++++ b/include/trace/hooks/logbuf.h
+@@ -15,7 +15,7 @@ struct printk_record;
+ struct printk_ringbuffer;
+ #else
+ /* struct printk_record, struct printk_ringbuffer */
+-#include <../kernel/printk/printk_ringbuffer.h>
++#include "../kernel/printk/printk_ringbuffer.h"
+ #endif /* __GENKSYMS__ */
+ 
+ DECLARE_HOOK(android_vh_logbuf,
+diff --git a/include/trace/hooks/mm.h b/include/trace/hooks/mm.h
+index 150cbdd..b9e3d05 100644
+--- a/include/trace/hooks/mm.h
++++ b/include/trace/hooks/mm.h
+@@ -32,7 +32,7 @@ struct mem_cgroup;
+ struct readahead_control;
+ #else
+ /* struct slabinfo */
+-#include <../mm/slab.h>
++#include "../mm/slab.h"
+ /* struct cgroup_subsys_state */
+ #include <linux/cgroup-defs.h>
+ /* struct device */
+diff --git a/include/trace/hooks/mmc_core.h b/include/trace/hooks/mmc_core.h
+index eb012e9..0595457 100644
+--- a/include/trace/hooks/mmc_core.h
++++ b/include/trace/hooks/mmc_core.h
+@@ -14,7 +14,7 @@
+ struct sdhci_host;
+ #else
+ /* struct sdhci_host */
+-#include <../drivers/mmc/host/sdhci.h>
++#include "../drivers/mmc/host/sdhci.h"
+ #endif
+ 
+ #ifdef __GENKSYMS__
+diff --git a/include/trace/hooks/typec.h b/include/trace/hooks/typec.h
+index 825cb37..9babf4a 100644
+--- a/include/trace/hooks/typec.h
++++ b/include/trace/hooks/typec.h
+@@ -16,7 +16,7 @@
+ struct tcpci_data;
+ #else
+ /* struct tcpci_data */
+-#include <../drivers/usb/typec/tcpm/tcpci.h>
++#include "../drivers/usb/typec/tcpm/tcpci.h"
+ #endif /* __GENKSYMS__ */
+ struct tcpci;
+ struct tcpm_port;
+diff --git a/include/trace/hooks/ufshcd.h b/include/trace/hooks/ufshcd.h
+index 1dc0ae9..47adef8 100644
+--- a/include/trace/hooks/ufshcd.h
++++ b/include/trace/hooks/ufshcd.h
+@@ -18,7 +18,7 @@ struct request;
+ struct scsi_device;
+ #else
+ /* struct ufs_hba, struct ufshcd_lrb, struct uic_command */
+-#include <../drivers/scsi/ufs/ufshcd.h>
++#include "../drivers/scsi/ufs/ufshcd.h"
+ /* struct request */
+ #include <linux/blkdev.h>
+ /* struct scsi_device */
+diff --git a/techpack/camera/Kbuild b/techpack/camera/Kbuild
+index a4c60b8..aa54935 100644
+--- a/techpack/camera/Kbuild
++++ b/techpack/camera/Kbuild
+@@ -1,3 +1,4 @@
++ccflags-y += -Wno-frame-larger-than
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ CAMERA_KERNEL_ROOT=$(srctree)/techpack/camera
+diff --git a/techpack/eva/msm/Kbuild b/techpack/eva/msm/Kbuild
+index b3794a6..466f330 100644
+--- a/techpack/eva/msm/Kbuild
++++ b/techpack/eva/msm/Kbuild
+@@ -1,3 +1,4 @@
++ccflags-y += -Wno-frame-larger-than
+ EVA_ROOT := $(srctree)/techpack/eva
+ 
+ LINUXINCLUDE    += -I$(EVA_ROOT)/include \

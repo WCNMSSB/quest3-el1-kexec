@@ -1,0 +1,327 @@
+name: Build Quest 3 Minimal PID1 Init (q3-init)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build_q3_init:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Install aarch64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu file
+
+      - name: Write and compile static q3-init
+        run: |
+          mkdir -p dist
+          cat > q3_init.c <<'EOF_C'
+          #define _GNU_SOURCE
+          #include <dirent.h>
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <linux/fs.h>
+          #include <signal.h>
+          #include <stdarg.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/ioctl.h>
+          #include <sys/mount.h>
+          #include <sys/stat.h>
+          #include <sys/syscall.h>
+          #include <sys/sysmacros.h>
+          #include <sys/types.h>
+          #include <time.h>
+          #include <unistd.h>
+
+          static int g_kfd = -1;
+          static char g_sdam[384];
+
+          static void nap_ms(int ms) {
+              struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+              nanosleep(&ts, NULL);
+          }
+
+          static void klog(const char *fmt, ...) {
+              char buf[512];
+              va_list ap;
+              va_start(ap, fmt);
+              int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+              va_end(ap);
+              if (n <= 0) return;
+              if (g_kfd >= 0) {
+                  (void)!write(g_kfd, buf, (size_t)n);
+              }
+          }
+
+          static int read_str(const char *path, char *out, size_t cap) {
+              int fd = open(path, O_RDONLY | O_CLOEXEC);
+              if (fd < 0) return -1;
+              ssize_t n = read(fd, out, cap - 1);
+              close(fd);
+              if (n <= 0) return -1;
+              while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) n--;
+              out[n] = 0;
+              return (int)n;
+          }
+
+          static int write_str(const char *path, const char *s) {
+              int fd = open(path, O_WRONLY | O_CLOEXEC);
+              if (fd < 0) return -errno;
+              size_t len = strlen(s);
+              ssize_t w = write(fd, s, len);
+              int e = errno;
+              close(fd);
+              return w == (ssize_t)len ? 0 : (w < 0 ? -e : -EIO);
+          }
+
+          static void find_sdam(void) {
+              if (g_sdam[0]) return;
+              DIR *d = opendir("/sys/bus/nvmem/devices");
+              if (!d) return;
+              struct dirent *e;
+              char fallback[384] = "";
+              while ((e = readdir(d)) != NULL) {
+                  if (strncmp(e->d_name, "spmi_sdam", 9) != 0) continue;
+                  char uep[384], ue[1024];
+                  snprintf(uep, sizeof(uep), "/sys/bus/nvmem/devices/%s/uevent", e->d_name);
+                  if (read_str(uep, ue, sizeof(ue)) <= 0) continue;
+                  char nvp[384];
+                  snprintf(nvp, sizeof(nvp), "/sys/bus/nvmem/devices/%s/nvmem", e->d_name);
+                  if (strstr(ue, "sdam@8500")) {
+                      snprintf(g_sdam, sizeof(g_sdam), "%s", nvp);
+                      break;
+                  }
+                  if (!fallback[0] && strstr(ue, "sdam@7100")) {
+                      snprintf(fallback, sizeof(fallback), "%s", nvp);
+                  }
+              }
+              closedir(d);
+              if (!g_sdam[0] && fallback[0]) snprintf(g_sdam, sizeof(g_sdam), "%s", fallback);
+          }
+
+          static void sdam_crumb(const char *tag) {
+              find_sdam();
+              if (!g_sdam[0]) return;
+              int fd = open(g_sdam, O_WRONLY | O_CLOEXEC);
+              if (fd < 0) return;
+              char buf[24];
+              memset(buf, 0, sizeof(buf));
+              snprintf(buf, sizeof(buf), "%s", tag);
+              (void)pwrite(fd, buf, 16, 0x60);
+              close(fd);
+          }
+
+          static int find_misc_dev(dev_t *out) {
+              DIR *d = opendir("/sys/class/block");
+              if (!d) return -ENOENT;
+              struct dirent *e;
+              while ((e = readdir(d)) != NULL) {
+                  if (e->d_name[0] == '.') continue;
+                  char uep[384], ue[2048], dp[384], ds[64];
+                  snprintf(uep, sizeof(uep), "/sys/class/block/%s/uevent", e->d_name);
+                  if (read_str(uep, ue, sizeof(ue)) <= 0) continue;
+                  if (!strstr(ue, "PARTNAME=misc\n") &&
+                      !(strlen(ue) >= 13 && strcmp(ue + strlen(ue) - 13, "PARTNAME=misc") == 0))
+                      continue;
+                  snprintf(dp, sizeof(dp), "/sys/class/block/%s/dev", e->d_name);
+                  if (read_str(dp, ds, sizeof(ds)) <= 0) continue;
+                  unsigned maj = 0, mnr = 0;
+                  if (sscanf(ds, "%u:%u", &maj, &mnr) == 2) {
+                      *out = makedev(maj, mnr);
+                      closedir(d);
+                      return 0;
+                  }
+              }
+              closedir(d);
+              return -ENOENT;
+          }
+
+          static void protect_misc_ro(void) {
+              dev_t dev = 0;
+              for (int i = 0; i < 60; i++) {
+                  if (find_misc_dev(&dev) == 0) break;
+                  nap_ms(50);
+              }
+              if (!dev) {
+                  klog("<4>Q3INIT misc partition not found yet\n");
+                  return;
+              }
+              unlink("/dev/q3-misc");
+              if (mknod("/dev/q3-misc", S_IFBLK | 0600, dev) != 0) {
+                  klog("<4>Q3INIT mknod misc failed: %d\n", errno);
+                  return;
+              }
+              int fd = open("/dev/q3-misc", O_RDONLY | O_CLOEXEC);
+              if (fd >= 0) {
+                  int one = 1, ro = 0;
+                  int rc = ioctl(fd, BLKROSET, &one);
+                  (void)ioctl(fd, BLKROGET, &ro);
+                  close(fd);
+                  klog("<4>Q3INIT misc RO rc=%d ro=%d\n", rc, ro);
+              }
+              unlink("/dev/q3-misc");
+          }
+
+          static void load_modules_seq(void) {
+              static char list[32768];
+              if (read_str("/lib/modules/modules.load", list, sizeof(list)) <= 0) {
+                  klog("<3>Q3INIT no /lib/modules/modules.load\n");
+                  return;
+              }
+              int ok = 0, fail = 0, idx = 0;
+              char *save = NULL;
+              for (char *line = strtok_r(list, "\n", &save); line; line = strtok_r(NULL, "\n", &save), idx++) {
+                  while (*line == ' ' || *line == '\t') line++;
+                  if (!*line) continue;
+                  char c[32];
+                  snprintf(c, sizeof(c), "%03d:%s", idx, line);
+                  sdam_crumb(c);
+                  char path[256];
+                  snprintf(path, sizeof(path), "/lib/modules/%s", line);
+                  int fd = open(path, O_RDONLY | O_CLOEXEC);
+                  if (fd < 0) {
+                      fail++;
+                      continue;
+                  }
+                  long rc = syscall(__NR_finit_module, fd, "", 0);
+                  int e = errno;
+                  close(fd);
+                  if (rc == 0 || e == EEXIST) {
+                      ok++;
+                  } else {
+                      fail++;
+                      klog("<4>Q3INIT mod %03d %s rc=-%d\n", idx, line, e);
+                  }
+              }
+              sdam_crumb("MODS_DONE");
+              klog("<4>Q3INIT modules loaded ok=%d fail=%d total=%d\n", ok, fail, idx);
+          }
+
+          static int setup_usb_acm(void) {
+              (void)mkdir("/config", 0755);
+              (void)mount("configfs", "/config", "configfs", 0, NULL);
+
+              /* Wait up to 8s for UDC to appear */
+              char udc[260] = "";
+              for (int i = 0; i < 80; i++) {
+                  DIR *d = opendir("/sys/class/udc");
+                  if (d) {
+                      struct dirent *e;
+                      while ((e = readdir(d)) != NULL) {
+                          if (e->d_name[0] != '.') {
+                              snprintf(udc, sizeof(udc), "%s", e->d_name);
+                              break;
+                          }
+                      }
+                      closedir(d);
+                  }
+                  if (udc[0]) break;
+                  nap_ms(100);
+              }
+              if (!udc[0]) {
+                  klog("<3>Q3INIT no UDC found in /sys/class/udc\n");
+                  return -ENOENT;
+              }
+
+              const char *g = "/config/usb_gadget/q3acm";
+              (void)mkdir(g, 0755);
+              (void)write_str("/config/usb_gadget/q3acm/idVendor", "0x1d6b");
+              (void)write_str("/config/usb_gadget/q3acm/idProduct", "0x0104");
+              (void)write_str("/config/usb_gadget/q3acm/bcdDevice", "0x0100");
+              (void)write_str("/config/usb_gadget/q3acm/bcdUSB", "0x0200");
+              (void)mkdir("/config/usb_gadget/q3acm/strings/0x409", 0755);
+              (void)write_str("/config/usb_gadget/q3acm/strings/0x409/serialnumber", "q3r73");
+              (void)write_str("/config/usb_gadget/q3acm/strings/0x409/manufacturer", "Quest3");
+              (void)write_str("/config/usb_gadget/q3acm/strings/0x409/product", "Q3 R73 ACM Log");
+              (void)mkdir("/config/usb_gadget/q3acm/configs/c.1", 0755);
+              (void)mkdir("/config/usb_gadget/q3acm/configs/c.1/strings/0x409", 0755);
+              (void)write_str("/config/usb_gadget/q3acm/configs/c.1/strings/0x409/configuration", "ACM");
+              (void)write_str("/config/usb_gadget/q3acm/configs/c.1/MaxPower", "500");
+              (void)mkdir("/config/usb_gadget/q3acm/functions/acm.gs0", 0755);
+              (void)symlink("/config/usb_gadget/q3acm/functions/acm.gs0",
+                            "/config/usb_gadget/q3acm/configs/c.1/acm.gs0");
+
+              int rc = write_str("/config/usb_gadget/q3acm/UDC", udc);
+              klog("<4>Q3INIT USB ACM bound to UDC=%s rc=%d\n", udc, rc);
+              sdam_crumb(rc == 0 ? "ACM_OK" : "ACM_FAIL");
+              return rc;
+          }
+
+          static void start_kmsg_logger(void) {
+              pid_t pid = fork();
+              if (pid != 0) return;
+              /* Child streams /dev/kmsg -> /dev/ttyGS0 forever */
+              int rfd = open("/dev/kmsg", O_RDONLY | O_CLOEXEC);
+              if (rfd < 0) _exit(1);
+              int wfd = -1;
+              char dev[32];
+              for (int i = 0; i < 100 && wfd < 0; i++) {
+                  if (read_str("/sys/class/tty/ttyGS0/dev", dev, sizeof(dev)) > 0) {
+                      unsigned maj = 0, mnr = 0;
+                      if (sscanf(dev, "%u:%u", &maj, &mnr) == 2) {
+                          unlink("/dev/q3-ttyGS0");
+                          if (mknod("/dev/q3-ttyGS0", S_IFCHR | 0600, makedev(maj, mnr)) == 0) {
+                              wfd = open("/dev/q3-ttyGS0", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+                          }
+                      }
+                  }
+                  if (wfd < 0) nap_ms(100);
+              }
+              if (wfd < 0) _exit(2);
+              char buf[1024];
+              for (;;) {
+                  ssize_t n = read(rfd, buf, sizeof(buf));
+                  if (n > 0) {
+                      (void)!write(wfd, buf, (size_t)n);
+                  } else if (n < 0 && errno == EPIPE) {
+                      continue;
+                  } else {
+                      nap_ms(50);
+                  }
+              }
+          }
+
+          int main(int argc, char **argv, char **envp) {
+              (void)argc;
+              (void)argv;
+              if (getpid() != 1) return 2;
+
+              (void)mkdir("/proc", 0555);
+              (void)mkdir("/sys", 0555);
+              (void)mkdir("/dev", 0755);
+              (void)mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
+              (void)mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
+              (void)mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, "mode=0755");
+              g_kfd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+
+              klog("<4>Q3INIT start pid=1\n");
+              load_modules_seq();
+              protect_misc_ro();
+              (void)setup_usb_acm();
+              start_kmsg_logger();
+
+              sdam_crumb("EXEC_INIT");
+              klog("<4>Q3INIT handoff -> /init\n");
+              if (g_kfd >= 0) close(g_kfd);
+
+              char *const init_argv[] = { (char *)"/init", NULL };
+              execve("/init", init_argv, envp);
+              for (;;) pause();
+          }
+          EOF_C
+          aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Werror -static q3_init.c -o dist/q3-init
+          file dist/q3-init
+          sha256sum dist/q3-init | tee dist/q3-init.sha256
+
+      - name: Upload q3-init artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: q3-init-aarch64-${{ github.run_id }}
+          retention-days: 14
+          path: dist/

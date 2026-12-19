@@ -1,19 +1,9 @@
 From 1c6821a6d2885b305d8afc962542db390a3d7856 Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:21 +0800
-Subject: [PATCH 01/10] arm64: user VA48 with kernel mappings pinned at VA39
+Subject: [PATCH 01/11] arm64: user VA48 with kernel mappings pinned at VA39
  (port from R73)
 
----
- arch/arm64/Kconfig                 |  3 ++-
- arch/arm64/include/asm/memory.h    | 16 ++++++++++++----
- arch/arm64/include/asm/processor.h |  3 ++-
- arch/arm64/kernel/kaslr.c          |  8 ++++++--
- arch/arm64/mm/init.c               |  3 ++-
- arch/arm64/mm/mmu.c                |  7 ++++---
- arch/arm64/mm/proc.S               | 16 +++++++++++++++-
- mm/util.c                          |  6 ++++++
- 8 files changed, 49 insertions(+), 13 deletions(-)
 
 diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
 index 1340a195..528129c2 100644

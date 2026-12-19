@@ -16,7 +16,7 @@ The series was generated from `6252af3` ("…5314533.3710.520", SUBLEVEL 252) an
 - `bcbad93099abe941ec56a53d2bd6e1a66e951981` — "…5243367.4880.520", SUBLEVEL 246, the build the device actually runs (**workflow default**).
 - `6252af3fa99bb3f7f2a73aaf96a68b0c4e2f0f1c` — tip, SUBLEVEL 252.
 
-## Series (10 commits)
+## Series (11 commits)
 
 | # | Commit | What |
 |---|--------|------|
@@ -30,6 +30,7 @@ The series was generated from `6252af3` ("…5314533.3710.520", SUBLEVEL 252) an
 | 0008 | clang build fixes | warnings as carried by R73, qcacld in-tree Kbuild path, trace-hook headers, misc drivers. |
 | 0009 | KernelSU (BakaSU) | vendored `drivers/kernelsu/` in-kernel root, wired via `drivers/{Kconfig,Makefile}`; SELinux observer rules in `security/selinux/ss/services.c`; tracepoint syscall-redirect hook (GKI2/5.10+). |
 | 0010 | NTSync | `drivers/misc/ntsync.c` + `include/uapi/linux/ntsync.h` NT synchronization primitive emulation, wired into `drivers/misc/{Kconfig,Makefile}`. Built-in (`=y`). |
+| 0011 | KernelSU `preinit/blob.S` | force-adds the one KSU asm file that the Windows checkout's `.gitignore *.s` rule case-matched and dropped (`blob.S` embeds the preinit runner via `.incbin`). Without it `drivers/kernelsu/built-in.a` fails with `llvm-ar: preinit/blob.o: No such file`. Pure new-file add. |
 
 ## Not carried
 

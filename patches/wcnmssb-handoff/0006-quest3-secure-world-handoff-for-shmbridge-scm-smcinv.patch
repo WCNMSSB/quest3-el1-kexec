@@ -1,23 +1,9 @@
 From 9397f785d863c8eabb32c13a6699bde045748f95 Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:27 +0800
-Subject: [PATCH 06/10] quest3: secure-world handoff for
+Subject: [PATCH 06/11] quest3: secure-world handoff for
  shmbridge/scm/smcinvoke/tmecom/hwkm/ICE (port from R73)
 
----
- drivers/crypto/msm/qce50.c           |   25 +
- drivers/crypto/msm/qcedev.c          |   18 +
- drivers/firmware/qcom_scm-smc.c      |  123 ++-
- drivers/firmware/qcom_scm.c          |    2 +-
- drivers/firmware/qtee_shmbridge.c    |  526 +++++++++---
- drivers/soc/qcom/crypto-qti-common.c |    4 +
- drivers/soc/qcom/crypto-qti-hwkm.c   |   30 +-
- drivers/soc/qcom/hwkm.c              |   18 +
- drivers/soc/qcom/smcinvoke.c         | 1168 +++++++++++++++++++++++++-
- drivers/soc/qcom/tmecom/tmecom.c     |  354 +++++---
- include/linux/tmecom.h               |   18 +
- 11 files changed, 2004 insertions(+), 282 deletions(-)
- create mode 100644 include/linux/tmecom.h
 
 diff --git a/drivers/crypto/msm/qce50.c b/drivers/crypto/msm/qce50.c
 index 09e42b05..6034888d 100644

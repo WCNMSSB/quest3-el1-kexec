@@ -1,36 +1,9 @@
 From 3d4bbd51a5c148da424297af7cc53571e3131e4c Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:29 +0800
-Subject: [PATCH 07/10] quest3: display/GPU/EVA/video/Wi-Fi handoff adaptations
+Subject: [PATCH 07/11] quest3: display/GPU/EVA/video/Wi-Fi handoff adaptations
  (port from R73)
 
----
- drivers/gpu/msm/Kconfig                       |  15 ++
- drivers/gpu/msm/adreno_gen7_gmu.c             |  11 +-
- drivers/gpu/msm/adreno_gen7_hwsched.c         |  46 ++++
- drivers/gpu/msm/adreno_gen7_hwsched_hfi.c     |  11 +
- drivers/gpu/msm/kgsl.c                        |   6 +
- drivers/gpu/msm/kgsl_iommu.c                  | 252 ++++++++++++++++--
- drivers/gpu/msm/kgsl_iommu.h                  |  12 +
- drivers/net/wireless/cnss2/main.c             |  21 +-
- techpack/display/msm/dsi/dsi_clk_manager.c    |   6 +
- techpack/display/msm/dsi/dsi_display.c        |  16 ++
- techpack/display/msm/dsi/dsi_drm.c            |   4 +
- techpack/display/msm/dsi/dsi_panel.c          |   5 +
- techpack/display/msm/msm_atomic.c             |  13 +
- techpack/display/msm/msm_smmu.c               |   5 +-
- techpack/display/msm/sde/sde_crtc.c           |   7 +
- techpack/display/msm/sde/sde_encoder.c        |   5 +
- techpack/display/msm/sde/sde_kms.c            | 123 ++++++++-
- techpack/display/msm/sde/sde_plane.c          |   4 +
- techpack/display/msm/sde_rsc.c                |  71 +++++
- techpack/display/msm/sde_rsc_hw_v3.c          |   8 +
- techpack/eva/msm/eva/cvp_fw_load.c            |  11 +
- techpack/eva/msm/eva/cvp_hfi.c                |  15 +-
- techpack/eva/msm/eva/msm_cvp_dsp.c            |   8 +
- techpack/eva/msm/eva/msm_cvp_res_parse.c      |   5 +-
- .../video/driver/vidc/src/msm_vidc_memory.c   |   2 +-
- 25 files changed, 638 insertions(+), 44 deletions(-)
 
 diff --git a/drivers/gpu/msm/Kconfig b/drivers/gpu/msm/Kconfig
 index 5d37a2bb..c192e600 100644

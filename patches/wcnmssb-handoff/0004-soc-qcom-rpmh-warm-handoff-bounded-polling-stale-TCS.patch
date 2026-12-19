@@ -1,14 +1,9 @@
 From 618f26127d87c78eb56fefc8450efdcbd6085da3 Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:25 +0800
-Subject: [PATCH 04/10] soc: qcom: rpmh: warm-handoff (bounded polling, stale
+Subject: [PATCH 04/11] soc: qcom: rpmh: warm-handoff (bounded polling, stale
  TCS cleanup, skip votes) (port from R73)
 
----
- drivers/soc/qcom/rpmh-internal.h |   5 +
- drivers/soc/qcom/rpmh-rsc.c      | 486 ++++++++++++++++++++++++++++---
- drivers/soc/qcom/rpmh.c          |  59 +++-
- 3 files changed, 506 insertions(+), 44 deletions(-)
 
 diff --git a/drivers/soc/qcom/rpmh-internal.h b/drivers/soc/qcom/rpmh-internal.h
 index a025c4b1..620cc138 100644

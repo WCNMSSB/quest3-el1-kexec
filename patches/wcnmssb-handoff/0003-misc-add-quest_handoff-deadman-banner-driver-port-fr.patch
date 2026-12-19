@@ -1,15 +1,9 @@
 From f2dc15c3d7679c96d2d20f585dd78d33153e59e1 Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:23 +0800
-Subject: [PATCH 03/10] misc: add quest_handoff deadman/banner driver (port
+Subject: [PATCH 03/11] misc: add quest_handoff deadman/banner driver (port
  from R73)
 
----
- drivers/misc/Kconfig         |  12 +++
- drivers/misc/Makefile        |   1 +
- drivers/misc/quest_handoff.c | 138 +++++++++++++++++++++++++++++++++++
- 3 files changed, 151 insertions(+)
- create mode 100644 drivers/misc/quest_handoff.c
 
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
 index 1b6acd97..2beca722 100644

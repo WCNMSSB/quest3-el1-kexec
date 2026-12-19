@@ -1,0 +1,25 @@
+From 168ff928afa3749f5823da0736d3ed649fd69f18 Mon Sep 17 00:00:00 2001
+From: Quest3 Handoff Port <port@localhost>
+Date: Sat, 19 Dec 2026 19:27:58 +0800
+Subject: [PATCH 11/11] kernelsu: force-add preinit/blob.S (dropped by Windows
+ .gitignore *.s case match)
+
+
+diff --git a/drivers/kernelsu/preinit/blob.S b/drivers/kernelsu/preinit/blob.S
+new file mode 100644
+index 00000000..84ca6c73
+--- /dev/null
++++ b/drivers/kernelsu/preinit/blob.S
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Embed the preinit runner. It is only needed until ksu_preinit_init() copies
++ * it into shmem, so keep it in an init section that is freed after load.
++ */
++	.section .init.rodata, "a"
++	.balign 16
++	.global ksu_preinit_runner_start
++ksu_preinit_runner_start:
++	.incbin KSU_PREINIT_RUNNER_BIN
++	.global ksu_preinit_runner_end
++ksu_preinit_runner_end:

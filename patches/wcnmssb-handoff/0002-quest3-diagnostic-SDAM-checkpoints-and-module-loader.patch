@@ -1,28 +1,9 @@
 From b53504cfda401b87a7f84351086afaae5843f658 Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:22 +0800
-Subject: [PATCH 02/10] quest3: diagnostic SDAM checkpoints and module loader
+Subject: [PATCH 02/11] quest3: diagnostic SDAM checkpoints and module loader
  version bypass (port from R73)
 
----
- block/partitions/core.c                |   2 +
- drivers/base/base.h                    |   1 +
- drivers/base/dd.c                      |  86 ++++
- drivers/base/platform.c                |   6 +
- drivers/nvmem/qcom-spmi-sdam.c         |   3 +
- fs/exec.c                              |   2 +
- include/linux/r71_checkpoint.h         | 340 +++++++++++++++
- include/linux/r73_storage_checkpoint.h |  10 +
- include/linux/r73_storage_sites.h      |  59 +++
- kernel/Makefile                        |   2 +
- kernel/module.c                        |  60 ++-
- kernel/r71-checkpoint.c                | 566 +++++++++++++++++++++++++
- kernel/sched/walt/walt_cfs.c           |   2 +-
- 13 files changed, 1124 insertions(+), 15 deletions(-)
- create mode 100644 include/linux/r71_checkpoint.h
- create mode 100644 include/linux/r73_storage_checkpoint.h
- create mode 100644 include/linux/r73_storage_sites.h
- create mode 100644 kernel/r71-checkpoint.c
 
 diff --git a/block/partitions/core.c b/block/partitions/core.c
 index 45fe4317..b4483523 100644

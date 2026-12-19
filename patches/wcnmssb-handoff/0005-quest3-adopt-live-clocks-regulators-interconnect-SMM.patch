@@ -1,35 +1,10 @@
 From b9704a3b348996b1690ba83f69b4aa7707ad0f99 Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:26 +0800
-Subject: [PATCH 05/10] quest3: adopt live
+Subject: [PATCH 05/11] quest3: adopt live
  clocks/regulators/interconnect/SMMU/UFS/USB/QMP after warm kexec (port from
  R73)
 
----
- drivers/clk/qcom/common.c                     |  79 +++
- drivers/clk/qcom/dispcc0-anorak.c             | 128 +++++
- drivers/clk/qcom/gpucc-anorak.c               |  26 +-
- drivers/interconnect/qcom/bcm-voter.c         | 151 +++++-
- drivers/interconnect/qcom/icc-rpmh.c          |  45 +-
- drivers/iommu/arm/arm-smmu/arm-smmu-qcom-pm.c |  37 +-
- drivers/iommu/arm/arm-smmu/arm-smmu.c         | 504 ++++++++++++++++--
- drivers/mailbox/msm_qmp.c                     |  79 +++
- drivers/of/of_reserved_mem.c                  |  21 +-
- drivers/power/reset/qcom-reboot-reason.c      | 438 ++++++++++++++-
- drivers/regulator/core.c                      |  57 ++
- drivers/regulator/proxy-consumer.c            |  73 +++
- drivers/regulator/rpmh-regulator.c            | 285 ++++++++++
- drivers/scsi/ufs/ufs-qcom-ice.c               |  46 +-
- drivers/scsi/ufs/ufs-qcom.c                   | 219 +++++++-
- drivers/scsi/ufs/ufshcd-crypto-qti.c          |  60 ++-
- drivers/scsi/ufs/ufshcd-crypto.c              |   8 +
- drivers/scsi/ufs/ufshcd.c                     | 347 +++++++++++-
- drivers/scsi/ufs/ufshcd.h                     |   3 +
- drivers/usb/dwc3/dwc3-msm-core.c              |  33 +-
- include/linux/regulator/machine.h             |  11 +
- include/linux/ufs-crypto-handoff.h            |  22 +
- 22 files changed, 2563 insertions(+), 109 deletions(-)
- create mode 100644 include/linux/ufs-crypto-handoff.h
 
 diff --git a/drivers/clk/qcom/common.c b/drivers/clk/qcom/common.c
 index 05d00b25..9200c321 100644

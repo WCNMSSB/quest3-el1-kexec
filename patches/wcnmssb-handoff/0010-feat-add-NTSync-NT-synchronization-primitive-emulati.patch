@@ -1,21 +1,13 @@
 From e2920f0263011e2b1a12a2e1880b8fe3cada62ee Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 18:10:36 +0800
-Subject: [PATCH 10/10] feat: add NTSync NT synchronization primitive emulation
+Subject: [PATCH 10/11] feat: add NTSync NT synchronization primitive emulation
  (port from R73)
 
 drivers/misc/ntsync.c + include/uapi/linux/ntsync.h, wired into
 drivers/misc/{Kconfig,Makefile}. Built builtin (CONFIG_NTSYNC=y via the
 target fragment) as R73 does; the earlier modpost failure only occurred
 when building it as a loadable module.
----
- drivers/misc/Kconfig        |   12 +
- drivers/misc/Makefile       |    1 +
- drivers/misc/ntsync.c       | 1297 +++++++++++++++++++++++++++++++++++
- include/uapi/linux/ntsync.h |   59 ++
- 4 files changed, 1369 insertions(+)
- create mode 100644 drivers/misc/ntsync.c
- create mode 100644 include/uapi/linux/ntsync.h
 
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
 index 2beca722..012afe3c 100644

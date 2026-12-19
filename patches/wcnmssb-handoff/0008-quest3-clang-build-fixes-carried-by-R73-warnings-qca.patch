@@ -1,54 +1,9 @@
 From 9d4e47ad029b21a5a870f02f23b066fb66e761ed Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:30 +0800
-Subject: [PATCH 08/10] quest3: clang build fixes carried by R73 (warnings,
+Subject: [PATCH 08/11] quest3: clang build fixes carried by R73 (warnings,
  qcacld in-tree path)
 
----
- drivers/block/mtip32xx/mtip32xx.c                  |  2 +-
- drivers/input/touchscreen/st/fts_lib/ftsFlash.c    |  2 +-
- drivers/input/touchscreen/st/fts_lib/ftsTest.c     |  2 +-
- drivers/scsi/pcmcia/nsp_cs.c                       |  2 +-
- .../target_if/green_ap/src/target_if_green_ap.c    |  2 +-
- .../dispatcher/src/wlan_mgmt_txrx_rx_reo_tgt_api.c |  2 +-
- .../green_ap/dispatcher/src/wlan_green_ap_api.c    |  2 +-
- .../dispatcher/src/wlan_green_ap_ucfg_api.c        |  2 +-
- .../dispatcher/src/wlan_reg_services_api.c         |  8 ++++----
- .../regulatory/dispatcher/src/wlan_reg_tgt_api.c   | 12 ++++++------
- .../regulatory/dispatcher/src/wlan_reg_ucfg_api.c  | 14 +++++++-------
- .../umac/scan/dispatcher/src/wlan_scan_tgt_api.c   |  2 +-
- .../umac/scan/dispatcher/src/wlan_scan_utils_api.c |  4 ++--
- drivers/staging/qcacld-3.0/Kbuild                  |  8 ++++----
- .../mlme/core/src/wlan_mlme_vdev_mgr_interface.c   |  4 ++--
- .../components/mlme/dispatcher/src/wlan_mlme_api.c |  2 +-
- .../connection_mgr/src/target_if_cm_roam_event.c   |  2 +-
- .../dispatcher/src/wlan_cm_roam_api.c              |  4 ++--
- .../umac/mlme/mlo_mgr/inc/wlan_mlo_mgr_roam.h      |  2 +-
- .../umac/mlme/mlo_mgr/src/wlan_mlo_mgr_roam.c      |  2 +-
- .../mac/src/pe/lim/lim_process_sme_req_messages.c  |  2 +-
- .../mac/src/pe/lim/lim_send_sme_rsp_messages.c     |  2 +-
- .../mac/src/pe/lim/lim_send_sme_rsp_messages.h     |  2 +-
- .../qcacld-3.0/core/sme/src/common/sme_api.c       |  2 +-
- .../qcacld-3.0/core/sme/src/csr/csr_api_roam.c     |  2 +-
- .../staging/qcacld-3.0/core/sme/src/csr/csr_util.c |  2 +-
- .../staging/qcacld-3.0/core/sme/src/rrm/sme_rrm.c  |  2 +-
- .../staging/qcacld-3.0/core/wma/src/wma_dev_if.c   |  2 +-
- drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c |  2 +-
- .../qcacld-3.0/core/wma/src/wma_scan_roam.c        |  2 +-
- .../staging/qcacld-3.0/core/wma/src/wma_utils.c    |  2 +-
- drivers/thermal/thermal_core.c                     |  2 +-
- include/trace/events/trace_msm_pil_event.h         |  2 +-
- include/trace/events/trace_msm_ssr_event.h         |  2 +-
- include/trace/hooks/binder.h                       |  4 ++--
- include/trace/hooks/block.h                        |  4 ++--
- include/trace/hooks/logbuf.h                       |  2 +-
- include/trace/hooks/mm.h                           |  2 +-
- include/trace/hooks/mmc_core.h                     |  2 +-
- include/trace/hooks/typec.h                        |  2 +-
- include/trace/hooks/ufshcd.h                       |  2 +-
- techpack/camera/Kbuild                             |  1 +
- techpack/eva/msm/Kbuild                            |  1 +
- 43 files changed, 65 insertions(+), 63 deletions(-)
 
 diff --git a/drivers/block/mtip32xx/mtip32xx.c b/drivers/block/mtip32xx/mtip32xx.c
 index 153e2cde..97c2ff9f 100644

@@ -1,7 +1,7 @@
 From 1c6821a6d2885b305d8afc962542db390a3d7856 Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:21 +0800
-Subject: [PATCH 1/8] arm64: user VA48 with kernel mappings pinned at VA39
+Subject: [PATCH 01/10] arm64: user VA48 with kernel mappings pinned at VA39
  (port from R73)
 
 ---
@@ -16,7 +16,7 @@ Subject: [PATCH 1/8] arm64: user VA48 with kernel mappings pinned at VA39
  8 files changed, 49 insertions(+), 13 deletions(-)
 
 diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
-index 1340a19..528129c 100644
+index 1340a195..528129c2 100644
 --- a/arch/arm64/Kconfig
 +++ b/arch/arm64/Kconfig
 @@ -255,7 +255,8 @@ config ARCH_MMAP_RND_BITS_MAX
@@ -30,7 +30,7 @@ index 1340a19..528129c 100644
         default 16 if ARM64_16K_PAGES
         default 18
 diff --git a/arch/arm64/include/asm/memory.h b/arch/arm64/include/asm/memory.h
-index 25be898..b0e8f8f 100644
+index 25be898f..b0e8f8f0 100644
 --- a/arch/arm64/include/asm/memory.h
 +++ b/arch/arm64/include/asm/memory.h
 @@ -30,7 +30,7 @@
@@ -79,7 +79,7 @@ index 25be898..b0e8f8f 100644
  extern s64			memstart_addr;
  /* PHYS_OFFSET - the physical address of the start of memory. */
 diff --git a/arch/arm64/include/asm/processor.h b/arch/arm64/include/asm/processor.h
-index 3d1df37..2390328 100644
+index 3d1df370..23903287 100644
 --- a/arch/arm64/include/asm/processor.h
 +++ b/arch/arm64/include/asm/processor.h
 @@ -53,7 +53,8 @@
@@ -93,7 +93,7 @@ index 3d1df37..2390328 100644
  
  #ifdef CONFIG_COMPAT
 diff --git a/arch/arm64/kernel/kaslr.c b/arch/arm64/kernel/kaslr.c
-index 341342b..072cc91 100644
+index 341342b2..072cc915 100644
 --- a/arch/arm64/kernel/kaslr.c
 +++ b/arch/arm64/kernel/kaslr.c
 @@ -122,8 +122,12 @@ u64 __init kaslr_early_init(void)
@@ -112,7 +112,7 @@ index 341342b..072cc91 100644
  	/* use the top 16 bits to randomize the linear region */
  	memstart_offset_seed = seed >> 48;
 diff --git a/arch/arm64/mm/init.c b/arch/arm64/mm/init.c
-index 0cbb63c..cf2957c 100644
+index 0cbb63cf..cf2957c4 100644
 --- a/arch/arm64/mm/init.c
 +++ b/arch/arm64/mm/init.c
 @@ -341,7 +341,8 @@ static void __init fdt_enforce_memory_region(void)
@@ -126,7 +126,7 @@ index 0cbb63c..cf2957c 100644
  	/* Handle linux,usable-memory-range property */
  	fdt_enforce_memory_region();
 diff --git a/arch/arm64/mm/mmu.c b/arch/arm64/mm/mmu.c
-index 6cafead..6bdd701 100644
+index 6cafeadb..6bdd7012 100644
 --- a/arch/arm64/mm/mmu.c
 +++ b/arch/arm64/mm/mmu.c
 @@ -735,7 +735,7 @@ static void __init map_kernel(pgd_t *pgdp)
@@ -158,7 +158,7 @@ index 6cafead..6bdd701 100644
  
  	if (IS_ENABLED(CONFIG_RANDOMIZE_BASE)) {
 diff --git a/arch/arm64/mm/proc.S b/arch/arm64/mm/proc.S
-index ee43c3c..ff04747 100644
+index ee43c3cf..ff047474 100644
 --- a/arch/arm64/mm/proc.S
 +++ b/arch/arm64/mm/proc.S
 @@ -434,7 +434,21 @@ SYM_FUNC_START(__cpu_setup)
@@ -185,7 +185,7 @@ index ee43c3c..ff04747 100644
  			TCR_TBI0 | TCR_A1 | TCR_KASAN_SW_FLAGS | TCR_MTE_FLAGS
  
 diff --git a/mm/util.c b/mm/util.c
-index a83f00f..78f2864 100644
+index a83f00f5..78f28649 100644
 --- a/mm/util.c
 +++ b/mm/util.c
 @@ -443,6 +443,12 @@ void arch_pick_mmap_layout(struct mm_struct *mm, struct rlimit *rlim_stack)

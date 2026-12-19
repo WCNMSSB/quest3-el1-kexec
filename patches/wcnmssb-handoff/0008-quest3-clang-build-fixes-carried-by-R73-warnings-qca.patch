@@ -1,7 +1,7 @@
 From 9d4e47ad029b21a5a870f02f23b066fb66e761ed Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:30 +0800
-Subject: [PATCH 8/8] quest3: clang build fixes carried by R73 (warnings,
+Subject: [PATCH 08/10] quest3: clang build fixes carried by R73 (warnings,
  qcacld in-tree path)
 
 ---
@@ -51,7 +51,7 @@ Subject: [PATCH 8/8] quest3: clang build fixes carried by R73 (warnings,
  43 files changed, 65 insertions(+), 63 deletions(-)
 
 diff --git a/drivers/block/mtip32xx/mtip32xx.c b/drivers/block/mtip32xx/mtip32xx.c
-index 153e2cd..97c2ff9 100644
+index 153e2cde..97c2ff9f 100644
 --- a/drivers/block/mtip32xx/mtip32xx.c
 +++ b/drivers/block/mtip32xx/mtip32xx.c
 @@ -26,7 +26,7 @@
@@ -64,7 +64,7 @@ index 153e2cd..97c2ff9 100644
  #include <linux/debugfs.h>
  #include <linux/prefetch.h>
 diff --git a/drivers/input/touchscreen/st/fts_lib/ftsFlash.c b/drivers/input/touchscreen/st/fts_lib/ftsFlash.c
-index 9fc3926..926dbcd 100644
+index 9fc3926d..926dbcdf 100644
 --- a/drivers/input/touchscreen/st/fts_lib/ftsFlash.c
 +++ b/drivers/input/touchscreen/st/fts_lib/ftsFlash.c
 @@ -72,7 +72,7 @@
@@ -77,7 +77,7 @@ index 9fc3926..926dbcd 100644
  #else
  #define LOAD_FW_FROM 0
 diff --git a/drivers/input/touchscreen/st/fts_lib/ftsTest.c b/drivers/input/touchscreen/st/fts_lib/ftsTest.c
-index baa0772..01f7060 100644
+index baa0772c..01f70605 100644
 --- a/drivers/input/touchscreen/st/fts_lib/ftsTest.c
 +++ b/drivers/input/touchscreen/st/fts_lib/ftsTest.c
 @@ -73,7 +73,7 @@
@@ -90,7 +90,7 @@ index baa0772..01f7060 100644
  
  static char tag[8] = "[ FTS ]\0";
 diff --git a/drivers/scsi/pcmcia/nsp_cs.c b/drivers/scsi/pcmcia/nsp_cs.c
-index bc5a623..a41555a 100644
+index bc5a6235..a41555a8 100644
 --- a/drivers/scsi/pcmcia/nsp_cs.c
 +++ b/drivers/scsi/pcmcia/nsp_cs.c
 @@ -41,7 +41,7 @@
@@ -103,7 +103,7 @@ index bc5a623..a41555a 100644
  
  #include <scsi/scsi.h>
 diff --git a/drivers/staging/qca-wifi-host-cmn/target_if/green_ap/src/target_if_green_ap.c b/drivers/staging/qca-wifi-host-cmn/target_if/green_ap/src/target_if_green_ap.c
-index be19ebe..b0aa6d2 100644
+index be19ebee..b0aa6d2e 100644
 --- a/drivers/staging/qca-wifi-host-cmn/target_if/green_ap/src/target_if_green_ap.c
 +++ b/drivers/staging/qca-wifi-host-cmn/target_if/green_ap/src/target_if_green_ap.c
 @@ -23,7 +23,7 @@
@@ -116,7 +116,7 @@ index be19ebe..b0aa6d2 100644
  #include <wmi_unified_api.h>
  
 diff --git a/drivers/staging/qca-wifi-host-cmn/umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_rx_reo_tgt_api.c b/drivers/staging/qca-wifi-host-cmn/umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_rx_reo_tgt_api.c
-index 420594a..80f090c 100644
+index 420594a3..80f090c4 100644
 --- a/drivers/staging/qca-wifi-host-cmn/umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_rx_reo_tgt_api.c
 +++ b/drivers/staging/qca-wifi-host-cmn/umac/cmn_services/mgmt_txrx/dispatcher/src/wlan_mgmt_txrx_rx_reo_tgt_api.c
 @@ -23,7 +23,7 @@
@@ -129,7 +129,7 @@ index 420594a..80f090c 100644
  QDF_STATUS
  tgt_mgmt_rx_reo_get_num_active_hw_links(struct wlan_objmgr_psoc *psoc,
 diff --git a/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_api.c b/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_api.c
-index 5900563..29ffdcf 100644
+index 5900563c..29ffdcf0 100644
 --- a/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_api.c
 +++ b/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_api.c
 @@ -21,7 +21,7 @@
@@ -142,7 +142,7 @@ index 5900563..29ffdcf 100644
  #include "cfg_green_ap_params.h"
  #include "cfg_ucfg_api.h"
 diff --git a/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_ucfg_api.c b/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_ucfg_api.c
-index 606ad62..45718e6 100644
+index 606ad62a..45718e68 100644
 --- a/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_ucfg_api.c
 +++ b/drivers/staging/qca-wifi-host-cmn/umac/green_ap/dispatcher/src/wlan_green_ap_ucfg_api.c
 @@ -23,7 +23,7 @@
@@ -155,7 +155,7 @@ index 606ad62..45718e6 100644
  QDF_STATUS ucfg_green_ap_enable_egap(struct wlan_objmgr_pdev *pdev)
  {
 diff --git a/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_services_api.c b/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_services_api.c
-index ff0b5b4..6ba2427 100644
+index ff0b5b49..6ba2427e 100644
 --- a/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_services_api.c
 +++ b/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_services_api.c
 @@ -37,10 +37,10 @@
@@ -174,7 +174,7 @@ index ff0b5b4..6ba2427 100644
  
  /**
 diff --git a/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_tgt_api.c b/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_tgt_api.c
-index 9644e1b..40fd97f 100644
+index 9644e1b0..40fd97f0 100644
 --- a/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_tgt_api.c
 +++ b/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_tgt_api.c
 @@ -29,12 +29,12 @@
@@ -197,7 +197,7 @@ index 9644e1b..40fd97f 100644
  QDF_STATUS tgt_reg_process_master_chan_list(struct cur_regulatory_info
  					    *reg_info)
 diff --git a/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_ucfg_api.c b/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_ucfg_api.c
-index 244b293..d71bf43 100644
+index 244b2934..d71bf43f 100644
 --- a/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_ucfg_api.c
 +++ b/drivers/staging/qca-wifi-host-cmn/umac/regulatory/dispatcher/src/wlan_reg_ucfg_api.c
 @@ -25,13 +25,13 @@
@@ -222,7 +222,7 @@ index 244b293..d71bf43 100644
  
  QDF_STATUS ucfg_reg_register_event_handler(uint8_t vdev_id, reg_event_cb cb,
 diff --git a/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_tgt_api.c b/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_tgt_api.c
-index a4cc8b3..9ffd89d 100644
+index a4cc8b3a..9ffd89dc 100644
 --- a/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_tgt_api.c
 +++ b/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_tgt_api.c
 @@ -31,7 +31,7 @@
@@ -235,7 +235,7 @@ index a4cc8b3..9ffd89d 100644
  static inline struct wlan_lmac_if_scan_tx_ops *
  wlan_psoc_get_scan_txops(struct wlan_objmgr_psoc *psoc)
 diff --git a/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_utils_api.c b/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_utils_api.c
-index 5bed168..3e6ce69 100644
+index 5bed1681..3e6ce69d 100644
 --- a/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_utils_api.c
 +++ b/drivers/staging/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_utils_api.c
 @@ -24,8 +24,8 @@
@@ -250,7 +250,7 @@ index 5bed168..3e6ce69 100644
  #if defined(WLAN_SAE_SINGLE_PMK) && defined(WLAN_FEATURE_ROAM_OFFLOAD)
  #include <wlan_mlme_api.h>
 diff --git a/drivers/staging/qcacld-3.0/Kbuild b/drivers/staging/qcacld-3.0/Kbuild
-index dd73c30..fa45076 100644
+index dd73c304..fa45076e 100644
 --- a/drivers/staging/qcacld-3.0/Kbuild
 +++ b/drivers/staging/qcacld-3.0/Kbuild
 @@ -1,7 +1,7 @@
@@ -274,7 +274,7 @@ index dd73c30..fa45076 100644
  	WLAN_COMMON_INC := $(WLAN_ROOT)/$(WLAN_COMMON_ROOT)
  	WLAN_FW_API := $(WLAN_ROOT)/../fw-api/
 diff --git a/drivers/staging/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c b/drivers/staging/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c
-index 65f99ac..307b502 100644
+index 65f99acb..307b5022 100644
 --- a/drivers/staging/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c
 +++ b/drivers/staging/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c
 @@ -27,12 +27,12 @@
@@ -293,7 +293,7 @@ index 65f99ac..307b502 100644
  #include <cm_utf.h>
  #include "target_if_cm_roam_event.h"
 diff --git a/drivers/staging/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c b/drivers/staging/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
-index 21adacb..be0baa2 100644
+index 21adacb0..be0baa2c 100644
 --- a/drivers/staging/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
 +++ b/drivers/staging/qcacld-3.0/components/mlme/dispatcher/src/wlan_mlme_api.c
 @@ -31,7 +31,7 @@
@@ -306,7 +306,7 @@ index 21adacb..be0baa2 100644
  #include "wlan_action_oui_main.h"
  #include "target_if.h"
 diff --git a/drivers/staging/qcacld-3.0/components/target_if/connection_mgr/src/target_if_cm_roam_event.c b/drivers/staging/qcacld-3.0/components/target_if/connection_mgr/src/target_if_cm_roam_event.c
-index aff0f7b..61c9194 100644
+index aff0f7b4..61c91946 100644
 --- a/drivers/staging/qcacld-3.0/components/target_if/connection_mgr/src/target_if_cm_roam_event.c
 +++ b/drivers/staging/qcacld-3.0/components/target_if/connection_mgr/src/target_if_cm_roam_event.c
 @@ -28,7 +28,7 @@
@@ -319,7 +319,7 @@ index aff0f7b..61c9194 100644
  #include "target_if_cm_roam_offload.h"
  #include <target_if_vdev_mgr_rx_ops.h>
 diff --git a/drivers/staging/qcacld-3.0/components/umac/mlme/connection_mgr/dispatcher/src/wlan_cm_roam_api.c b/drivers/staging/qcacld-3.0/components/umac/mlme/connection_mgr/dispatcher/src/wlan_cm_roam_api.c
-index f1d5bde..0c889ed 100644
+index f1d5bde8..0c889ed0 100644
 --- a/drivers/staging/qcacld-3.0/components/umac/mlme/connection_mgr/dispatcher/src/wlan_cm_roam_api.c
 +++ b/drivers/staging/qcacld-3.0/components/umac/mlme/connection_mgr/dispatcher/src/wlan_cm_roam_api.c
 @@ -26,13 +26,13 @@
@@ -339,7 +339,7 @@ index f1d5bde..0c889ed 100644
  #include "wlan_connectivity_logging.h"
  #include "target_if.h"
 diff --git a/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/inc/wlan_mlo_mgr_roam.h b/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/inc/wlan_mlo_mgr_roam.h
-index a766dd6..493b255 100644
+index a766dd6b..493b255e 100644
 --- a/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/inc/wlan_mlo_mgr_roam.h
 +++ b/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/inc/wlan_mlo_mgr_roam.h
 @@ -23,7 +23,7 @@
@@ -352,7 +352,7 @@ index a766dd6..493b255 100644
  #ifdef WLAN_FEATURE_11BE_MLO
  
 diff --git a/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/src/wlan_mlo_mgr_roam.c b/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/src/wlan_mlo_mgr_roam.c
-index 016370d..8181fd7 100644
+index 016370df..8181fd76 100644
 --- a/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/src/wlan_mlo_mgr_roam.c
 +++ b/drivers/staging/qcacld-3.0/components/umac/mlme/mlo_mgr/src/wlan_mlo_mgr_roam.c
 @@ -25,7 +25,7 @@
@@ -365,7 +365,7 @@ index 016370d..8181fd7 100644
  #include "wlan_mlme_vdev_mgr_interface.h"
  #include <include/wlan_mlme_cmn.h>
 diff --git a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_process_sme_req_messages.c b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_process_sme_req_messages.c
-index 74452a0..02ee049 100644
+index 74452a00..02ee049b 100644
 --- a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_process_sme_req_messages.c
 +++ b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_process_sme_req_messages.c
 @@ -57,7 +57,7 @@
@@ -378,7 +378,7 @@ index 74452a0..02ee049 100644
  #include <wlan_cm_api.h>
  #include <wlan_mlme_api.h>
 diff --git a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.c b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.c
-index b83ecea..636201a 100644
+index b83eceac..636201a5 100644
 --- a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.c
 +++ b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.c
 @@ -55,7 +55,7 @@
@@ -391,7 +391,7 @@ index b83ecea..636201a 100644
  #include <spatial_reuse_api.h>
  
 diff --git a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.h b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.h
-index 8fc3e65..02edb70 100644
+index 8fc3e654..02edb70c 100644
 --- a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.h
 +++ b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_send_sme_rsp_messages.h
 @@ -34,7 +34,7 @@
@@ -404,7 +404,7 @@ index 8fc3e65..02edb70 100644
  /* Functions for sending responses up the stack */
  
 diff --git a/drivers/staging/qcacld-3.0/core/sme/src/common/sme_api.c b/drivers/staging/qcacld-3.0/core/sme/src/common/sme_api.c
-index ff07d58..f7a1abc 100644
+index ff07d58e..f7a1abc1 100644
 --- a/drivers/staging/qcacld-3.0/core/sme/src/common/sme_api.c
 +++ b/drivers/staging/qcacld-3.0/core/sme/src/common/sme_api.c
 @@ -74,7 +74,7 @@
@@ -417,7 +417,7 @@ index ff07d58..f7a1abc 100644
  #include "wlan_cm_roam_ucfg_api.h"
  #include <cm_utf.h>
 diff --git a/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_api_roam.c b/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_api_roam.c
-index d5b6109..c784ddc 100644
+index d5b61092..c784ddce 100644
 --- a/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_api_roam.c
 +++ b/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_api_roam.c
 @@ -69,7 +69,7 @@
@@ -430,7 +430,7 @@ index d5b6109..c784ddc 100644
  
  #include <ol_defines.h>
 diff --git a/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_util.c b/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_util.c
-index d02263a..30eb4e9 100644
+index d02263a8..30eb4e9a 100644
 --- a/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_util.c
 +++ b/drivers/staging/qcacld-3.0/core/sme/src/csr/csr_util.c
 @@ -35,7 +35,7 @@
@@ -443,7 +443,7 @@ index d02263a..30eb4e9 100644
  #include "wlan_objmgr_vdev_obj.h"
  
 diff --git a/drivers/staging/qcacld-3.0/core/sme/src/rrm/sme_rrm.c b/drivers/staging/qcacld-3.0/core/sme/src/rrm/sme_rrm.c
-index 420ea93..24d261b 100644
+index 420ea933..24d261be 100644
 --- a/drivers/staging/qcacld-3.0/core/sme/src/rrm/sme_rrm.c
 +++ b/drivers/staging/qcacld-3.0/core/sme/src/rrm/sme_rrm.c
 @@ -39,7 +39,7 @@
@@ -456,7 +456,7 @@ index 420ea93..24d261b 100644
  
  /* Roam score for a neighbor AP will be calculated based on the below
 diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_dev_if.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_dev_if.c
-index 175e461..857d259 100644
+index 175e4616..857d2590 100644
 --- a/drivers/staging/qcacld-3.0/core/wma/src/wma_dev_if.c
 +++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_dev_if.c
 @@ -94,7 +94,7 @@
@@ -469,7 +469,7 @@ index 175e461..857d259 100644
  #include "wlan_mlo_mgr_peer.h"
  #include "wifi_pos_api.h"
 diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c
-index 5bb1540..5cdca86 100644
+index 5bb15401..5cdca868 100644
 --- a/drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c
 +++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_mgmt.c
 @@ -80,7 +80,7 @@
@@ -482,7 +482,7 @@ index 5bb1540..5cdca86 100644
  
  #if defined(CONNECTIVITY_PKTLOG) || !defined(REMOVE_PKT_LOG)
 diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_scan_roam.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_scan_roam.c
-index 285ff31..5c86416 100644
+index 285ff31b..5c864169 100644
 --- a/drivers/staging/qcacld-3.0/core/wma/src/wma_scan_roam.c
 +++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_scan_roam.c
 @@ -87,7 +87,7 @@
@@ -495,7 +495,7 @@ index 285ff31..5c86416 100644
  #include "wlan_mlo_mgr_roam.h"
  #include "lim_mlo.h"
 diff --git a/drivers/staging/qcacld-3.0/core/wma/src/wma_utils.c b/drivers/staging/qcacld-3.0/core/wma/src/wma_utils.c
-index 113005a..0dfc31c 100644
+index 113005ab..0dfc31cc 100644
 --- a/drivers/staging/qcacld-3.0/core/wma/src/wma_utils.c
 +++ b/drivers/staging/qcacld-3.0/core/wma/src/wma_utils.c
 @@ -64,7 +64,7 @@
@@ -508,7 +508,7 @@ index 113005a..0dfc31c 100644
  #include <cdp_txrx_host_stats.h>
  #include "wlan_mlme_ucfg_api.h"
 diff --git a/drivers/thermal/thermal_core.c b/drivers/thermal/thermal_core.c
-index 0054bc9..fd4a9e3 100644
+index 0054bc91..fd4a9e33 100644
 --- a/drivers/thermal/thermal_core.c
 +++ b/drivers/thermal/thermal_core.c
 @@ -21,7 +21,7 @@
@@ -521,7 +521,7 @@ index 0054bc9..fd4a9e3 100644
  #define CREATE_TRACE_POINTS
  #include <trace/events/thermal.h>
 diff --git a/include/trace/events/trace_msm_pil_event.h b/include/trace/events/trace_msm_pil_event.h
-index 24b4b1c..0a27f02 100644
+index 24b4b1c0..0a27f026 100644
 --- a/include/trace/events/trace_msm_pil_event.h
 +++ b/include/trace/events/trace_msm_pil_event.h
 @@ -10,7 +10,7 @@
@@ -534,7 +534,7 @@ index 24b4b1c..0a27f02 100644
  TRACE_EVENT(pil_event,
  
 diff --git a/include/trace/events/trace_msm_ssr_event.h b/include/trace/events/trace_msm_ssr_event.h
-index b1c1f97..e3c76e1 100644
+index b1c1f978..e3c76e16 100644
 --- a/include/trace/events/trace_msm_ssr_event.h
 +++ b/include/trace/events/trace_msm_ssr_event.h
 @@ -10,7 +10,7 @@
@@ -547,7 +547,7 @@ index b1c1f97..e3c76e1 100644
  TRACE_EVENT(pil_notif,
  
 diff --git a/include/trace/hooks/binder.h b/include/trace/hooks/binder.h
-index 2349176..01a229c 100644
+index 23491769..01a229cb 100644
 --- a/include/trace/hooks/binder.h
 +++ b/include/trace/hooks/binder.h
 @@ -21,9 +21,9 @@ struct binder_work;
@@ -563,7 +563,7 @@ index 2349176..01a229c 100644
  
  #ifdef __GENKSYMS__
 diff --git a/include/trace/hooks/block.h b/include/trace/hooks/block.h
-index 9126e6c..dbc02b0 100644
+index 9126e6c0..dbc02b01 100644
 --- a/include/trace/hooks/block.h
 +++ b/include/trace/hooks/block.h
 @@ -17,9 +17,9 @@ struct blk_mq_tag_set;
@@ -579,7 +579,7 @@ index 9126e6c..dbc02b0 100644
  #include <linux/blk-mq.h>
  #endif /* __GENKSYMS__ */
 diff --git a/include/trace/hooks/logbuf.h b/include/trace/hooks/logbuf.h
-index 3794192..8d0cff4 100644
+index 37941925..8d0cff47 100644
 --- a/include/trace/hooks/logbuf.h
 +++ b/include/trace/hooks/logbuf.h
 @@ -15,7 +15,7 @@ struct printk_record;
@@ -592,7 +592,7 @@ index 3794192..8d0cff4 100644
  
  DECLARE_HOOK(android_vh_logbuf,
 diff --git a/include/trace/hooks/mm.h b/include/trace/hooks/mm.h
-index 150cbdd..b9e3d05 100644
+index 150cbdd4..b9e3d050 100644
 --- a/include/trace/hooks/mm.h
 +++ b/include/trace/hooks/mm.h
 @@ -32,7 +32,7 @@ struct mem_cgroup;
@@ -605,7 +605,7 @@ index 150cbdd..b9e3d05 100644
  #include <linux/cgroup-defs.h>
  /* struct device */
 diff --git a/include/trace/hooks/mmc_core.h b/include/trace/hooks/mmc_core.h
-index eb012e9..0595457 100644
+index eb012e9c..05954570 100644
 --- a/include/trace/hooks/mmc_core.h
 +++ b/include/trace/hooks/mmc_core.h
 @@ -14,7 +14,7 @@
@@ -618,7 +618,7 @@ index eb012e9..0595457 100644
  
  #ifdef __GENKSYMS__
 diff --git a/include/trace/hooks/typec.h b/include/trace/hooks/typec.h
-index 825cb37..9babf4a 100644
+index 825cb37b..9babf4ae 100644
 --- a/include/trace/hooks/typec.h
 +++ b/include/trace/hooks/typec.h
 @@ -16,7 +16,7 @@
@@ -631,7 +631,7 @@ index 825cb37..9babf4a 100644
  struct tcpci;
  struct tcpm_port;
 diff --git a/include/trace/hooks/ufshcd.h b/include/trace/hooks/ufshcd.h
-index 1dc0ae9..47adef8 100644
+index 1dc0ae95..47adef86 100644
 --- a/include/trace/hooks/ufshcd.h
 +++ b/include/trace/hooks/ufshcd.h
 @@ -18,7 +18,7 @@ struct request;
@@ -644,7 +644,7 @@ index 1dc0ae9..47adef8 100644
  #include <linux/blkdev.h>
  /* struct scsi_device */
 diff --git a/techpack/camera/Kbuild b/techpack/camera/Kbuild
-index a4c60b8..aa54935 100644
+index a4c60b89..aa549353 100644
 --- a/techpack/camera/Kbuild
 +++ b/techpack/camera/Kbuild
 @@ -1,3 +1,4 @@
@@ -653,7 +653,7 @@ index a4c60b8..aa54935 100644
  
  CAMERA_KERNEL_ROOT=$(srctree)/techpack/camera
 diff --git a/techpack/eva/msm/Kbuild b/techpack/eva/msm/Kbuild
-index b3794a6..466f330 100644
+index b3794a67..466f3302 100644
 --- a/techpack/eva/msm/Kbuild
 +++ b/techpack/eva/msm/Kbuild
 @@ -1,3 +1,4 @@

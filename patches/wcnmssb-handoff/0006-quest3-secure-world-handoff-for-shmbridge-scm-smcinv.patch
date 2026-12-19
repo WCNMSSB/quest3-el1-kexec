@@ -1,7 +1,7 @@
 From 9397f785d863c8eabb32c13a6699bde045748f95 Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:27 +0800
-Subject: [PATCH 6/8] quest3: secure-world handoff for
+Subject: [PATCH 06/10] quest3: secure-world handoff for
  shmbridge/scm/smcinvoke/tmecom/hwkm/ICE (port from R73)
 
 ---
@@ -20,7 +20,7 @@ Subject: [PATCH 6/8] quest3: secure-world handoff for
  create mode 100644 include/linux/tmecom.h
 
 diff --git a/drivers/crypto/msm/qce50.c b/drivers/crypto/msm/qce50.c
-index 09e42b0..6034888 100644
+index 09e42b05..6034888d 100644
 --- a/drivers/crypto/msm/qce50.c
 +++ b/drivers/crypto/msm/qce50.c
 @@ -389,12 +389,27 @@ static int qce_dma_unmap_sg(struct device *dev, struct scatterlist *sg,
@@ -107,7 +107,7 @@ index 09e42b0..6034888 100644
  		goto err;
  	qce_setup_ce_sps_data(pce_dev);
 diff --git a/drivers/crypto/msm/qcedev.c b/drivers/crypto/msm/qcedev.c
-index 4235311..d9c1a8f 100644
+index 42353119..d9c1a8f4 100644
 --- a/drivers/crypto/msm/qcedev.c
 +++ b/drivers/crypto/msm/qcedev.c
 @@ -2537,6 +2537,19 @@ exit_free_qcedev_areq:
@@ -159,7 +159,7 @@ index 4235311..d9c1a8f 100644
  		pr_err("%s Unable to set to low bandwidth\n", __func__);
  		goto exit_qce_close;
 diff --git a/drivers/firmware/qcom_scm-smc.c b/drivers/firmware/qcom_scm-smc.c
-index 0dd339b..f450ee1 100644
+index 0dd339be..f450ee1c 100644
 --- a/drivers/firmware/qcom_scm-smc.c
 +++ b/drivers/firmware/qcom_scm-smc.c
 @@ -6,6 +6,8 @@
@@ -400,7 +400,7 @@ index 0dd339b..f450ee1 100644
  			qtee_shmbridge_free_shm(&shm);
  		else
 diff --git a/drivers/firmware/qcom_scm.c b/drivers/firmware/qcom_scm.c
-index 30e3983..6add175 100644
+index 30e39839..6add175b 100644
 --- a/drivers/firmware/qcom_scm.c
 +++ b/drivers/firmware/qcom_scm.c
 @@ -2685,7 +2685,7 @@ struct completion *qcom_scm_lookup_wq(struct qcom_scm *scm, u32 wq_ctx)
@@ -413,7 +413,7 @@ index 30e3983..6add175 100644
  		devm_kfree(scm->dev, wq);
  		wq = ERR_PTR(err);
 diff --git a/drivers/firmware/qtee_shmbridge.c b/drivers/firmware/qtee_shmbridge.c
-index b2c9a9a..bf800ef 100644
+index b2c9a9a4..bf800efb 100644
 --- a/drivers/firmware/qtee_shmbridge.c
 +++ b/drivers/firmware/qtee_shmbridge.c
 @@ -8,6 +8,9 @@
@@ -1179,7 +1179,7 @@ index b2c9a9a..bf800ef 100644
  
  static const struct of_device_id qtee_shmbridge_of_match[] = {
 diff --git a/drivers/soc/qcom/crypto-qti-common.c b/drivers/soc/qcom/crypto-qti-common.c
-index cc753f9..ebe7e59 100644
+index cc753f92..ebe7e596 100644
 --- a/drivers/soc/qcom/crypto-qti-common.c
 +++ b/drivers/soc/qcom/crypto-qti-common.c
 @@ -7,6 +7,7 @@
@@ -1208,7 +1208,7 @@ index cc753f9..ebe7e59 100644
  			__func__, err);
  	}
 diff --git a/drivers/soc/qcom/crypto-qti-hwkm.c b/drivers/soc/qcom/crypto-qti-hwkm.c
-index f69aaf6..7203289 100644
+index f69aaf64..72032896 100644
 --- a/drivers/soc/qcom/crypto-qti-hwkm.c
 +++ b/drivers/soc/qcom/crypto-qti-hwkm.c
 @@ -13,6 +13,7 @@
@@ -1313,7 +1313,7 @@ index f69aaf6..7203289 100644
  }
  EXPORT_SYMBOL(crypto_qti_disable_platform);
 diff --git a/drivers/soc/qcom/hwkm.c b/drivers/soc/qcom/hwkm.c
-index c859adf..61414f7 100644
+index c859adf1..61414f77 100644
 --- a/drivers/soc/qcom/hwkm.c
 +++ b/drivers/soc/qcom/hwkm.c
 @@ -25,6 +25,8 @@
@@ -1363,7 +1363,7 @@ index c859adf..61414f7 100644
  							err);
  		return -EINVAL;
 diff --git a/drivers/soc/qcom/smcinvoke.c b/drivers/soc/qcom/smcinvoke.c
-index 3e9b687..22d6073 100644
+index 3e9b6873..22d6073b 100644
 --- a/drivers/soc/qcom/smcinvoke.c
 +++ b/drivers/soc/qcom/smcinvoke.c
 @@ -7,6 +7,7 @@
@@ -2657,7 +2657,7 @@ index 3e9b687..22d6073 100644
  	ret = qtee_shmbridge_allocate_shm(SMCINVOKE_TZ_MIN_BUF_SIZE, &in_shm);
  	if (ret) {
 diff --git a/drivers/soc/qcom/tmecom/tmecom.c b/drivers/soc/qcom/tmecom/tmecom.c
-index d4ed112..ec2e95a 100644
+index d4ed1120..ec2e95a8 100644
 --- a/drivers/soc/qcom/tmecom/tmecom.c
 +++ b/drivers/soc/qcom/tmecom/tmecom.c
 @@ -16,6 +16,11 @@
@@ -3132,7 +3132,7 @@ index d4ed112..ec2e95a 100644
  }
 diff --git a/include/linux/tmecom.h b/include/linux/tmecom.h
 new file mode 100644
-index 0000000..5e2c559
+index 00000000..5e2c559f
 --- /dev/null
 +++ b/include/linux/tmecom.h
 @@ -0,0 +1,18 @@

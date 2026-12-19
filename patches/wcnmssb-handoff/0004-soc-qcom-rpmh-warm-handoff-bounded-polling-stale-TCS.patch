@@ -1,8 +1,8 @@
 From 618f26127d87c78eb56fefc8450efdcbd6085da3 Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:25 +0800
-Subject: [PATCH 4/8] soc: qcom: rpmh: warm-handoff (bounded polling, stale TCS
- cleanup, skip votes) (port from R73)
+Subject: [PATCH 04/10] soc: qcom: rpmh: warm-handoff (bounded polling, stale
+ TCS cleanup, skip votes) (port from R73)
 
 ---
  drivers/soc/qcom/rpmh-internal.h |   5 +
@@ -11,7 +11,7 @@ Subject: [PATCH 4/8] soc: qcom: rpmh: warm-handoff (bounded polling, stale TCS
  3 files changed, 506 insertions(+), 44 deletions(-)
 
 diff --git a/drivers/soc/qcom/rpmh-internal.h b/drivers/soc/qcom/rpmh-internal.h
-index a025c4b..620cc13 100644
+index a025c4b1..620cc138 100644
 --- a/drivers/soc/qcom/rpmh-internal.h
 +++ b/drivers/soc/qcom/rpmh-internal.h
 @@ -146,6 +146,10 @@ struct rsc_drv {
@@ -34,7 +34,7 @@ index a025c4b..620cc13 100644
  
  void rpmh_tx_done(const struct tcs_request *msg);
 diff --git a/drivers/soc/qcom/rpmh-rsc.c b/drivers/soc/qcom/rpmh-rsc.c
-index df06fd5..bad8631 100644
+index df06fd52..bad86319 100644
 --- a/drivers/soc/qcom/rpmh-rsc.c
 +++ b/drivers/soc/qcom/rpmh-rsc.c
 @@ -12,6 +12,7 @@
@@ -721,7 +721,7 @@ index df06fd5..bad8631 100644
 +}
 +EXPORT_SYMBOL_GPL(rpmh_rsc_handoff_mode);
 diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
-index bb40a49..df81679 100644
+index bb40a494..df81679f 100644
 --- a/drivers/soc/qcom/rpmh.c
 +++ b/drivers/soc/qcom/rpmh.c
 @@ -69,6 +69,12 @@ struct batch_cache_req {

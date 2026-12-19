@@ -1,7 +1,7 @@
 From b9704a3b348996b1690ba83f69b4aa7707ad0f99 Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:26 +0800
-Subject: [PATCH 5/8] quest3: adopt live
+Subject: [PATCH 05/10] quest3: adopt live
  clocks/regulators/interconnect/SMMU/UFS/USB/QMP after warm kexec (port from
  R73)
 
@@ -32,7 +32,7 @@ Subject: [PATCH 5/8] quest3: adopt live
  create mode 100644 include/linux/ufs-crypto-handoff.h
 
 diff --git a/drivers/clk/qcom/common.c b/drivers/clk/qcom/common.c
-index 05d00b2..9200c32 100644
+index 05d00b25..9200c321 100644
 --- a/drivers/clk/qcom/common.c
 +++ b/drivers/clk/qcom/common.c
 @@ -433,8 +433,87 @@ int qcom_cc_probe_by_index(struct platform_device *pdev, int index,
@@ -124,7 +124,7 @@ index 05d00b2..9200c32 100644
  	clk_sync_state(dev);
  
 diff --git a/drivers/clk/qcom/dispcc0-anorak.c b/drivers/clk/qcom/dispcc0-anorak.c
-index 41f4764..ba4d086 100644
+index 41f47644..ba4d0860 100644
 --- a/drivers/clk/qcom/dispcc0-anorak.c
 +++ b/drivers/clk/qcom/dispcc0-anorak.c
 @@ -5,6 +5,7 @@
@@ -285,7 +285,7 @@ index 41f4764..ba4d086 100644
  	dev_info(&pdev->dev, "Registered DISP CC 0 clocks\n");
  
 diff --git a/drivers/clk/qcom/gpucc-anorak.c b/drivers/clk/qcom/gpucc-anorak.c
-index 567865e..f72846d 100644
+index 567865e3..f72846d9 100644
 --- a/drivers/clk/qcom/gpucc-anorak.c
 +++ b/drivers/clk/qcom/gpucc-anorak.c
 @@ -619,6 +619,24 @@ static const struct of_device_id gpu_cc_anorak_match_table[] = {
@@ -329,7 +329,7 @@ index 567865e..f72846d 100644
  	regmap_write(regmap, 0x9534, 0x0);
  
 diff --git a/drivers/interconnect/qcom/bcm-voter.c b/drivers/interconnect/qcom/bcm-voter.c
-index 55ac249..8527595 100644
+index 55ac249c..85275951 100644
 --- a/drivers/interconnect/qcom/bcm-voter.c
 +++ b/drivers/interconnect/qcom/bcm-voter.c
 @@ -19,6 +19,116 @@
@@ -513,7 +513,7 @@ index 55ac249..8527595 100644
  		pr_err("Error sending AMC RPMH requests (%d)\n", ret);
  		goto out;
 diff --git a/drivers/interconnect/qcom/icc-rpmh.c b/drivers/interconnect/qcom/icc-rpmh.c
-index 9405206..f0e458a 100644
+index 94052069..f0e458a5 100644
 --- a/drivers/interconnect/qcom/icc-rpmh.c
 +++ b/drivers/interconnect/qcom/icc-rpmh.c
 @@ -5,6 +5,7 @@
@@ -633,7 +633,7 @@ index 9405206..f0e458a 100644
  	mutex_unlock(&probe_list_lock);
  }
 diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom-pm.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom-pm.c
-index 81b81ab..521795a 100644
+index 81b81abb..521795ab 100644
 --- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom-pm.c
 +++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom-pm.c
 @@ -5,6 +5,7 @@
@@ -709,7 +709,7 @@ index 81b81ab..521795a 100644
  	if (!of_find_property(dev->of_node, "interconnects", NULL)) {
  		dev_dbg(dev, "No interconnect info\n");
 diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
-index 7dd1a67..1f23d1e 100644
+index 7dd1a67f..1f23d1e9 100644
 --- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
 +++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
 @@ -86,6 +86,59 @@ module_param(disable_bypass, bool, S_IRUGO);
@@ -1409,7 +1409,7 @@ index 7dd1a67..1f23d1e 100644
  	/*
  	 * We want to avoid touching dev->power.lock in fastpaths unless
 diff --git a/drivers/mailbox/msm_qmp.c b/drivers/mailbox/msm_qmp.c
-index 5f88caf..a498f74 100644
+index 5f88cafd..a498f74a 100644
 --- a/drivers/mailbox/msm_qmp.c
 +++ b/drivers/mailbox/msm_qmp.c
 @@ -541,6 +541,83 @@ static irqreturn_t qmp_irq_handler(int irq, void *priv)
@@ -1506,7 +1506,7 @@ index 5f88caf..a498f74 100644
  		mbox->version.features = desc.features;
  		set_ucore_link_ack(mbox, desc.ucore.link_state);
 diff --git a/drivers/of/of_reserved_mem.c b/drivers/of/of_reserved_mem.c
-index 6c95bbd..921d13a 100644
+index 6c95bbdf..921d13a5 100644
 --- a/drivers/of/of_reserved_mem.c
 +++ b/drivers/of/of_reserved_mem.c
 @@ -22,7 +22,11 @@
@@ -1545,7 +1545,7 @@ index 6c95bbd..921d13a 100644
  			if (err != 0 && err != -ENOENT) {
  				pr_info("node %s compatible matching fail\n",
 diff --git a/drivers/power/reset/qcom-reboot-reason.c b/drivers/power/reset/qcom-reboot-reason.c
-index 71ce911..585ef9d 100644
+index 71ce9118..585ef9d4 100644
 --- a/drivers/power/reset/qcom-reboot-reason.c
 +++ b/drivers/power/reset/qcom-reboot-reason.c
 @@ -8,11 +8,33 @@
@@ -2020,7 +2020,7 @@ index 71ce911..585ef9d 100644
  MODULE_DESCRIPTION("MSM Reboot Reason Driver");
  MODULE_LICENSE("GPL v2");
 diff --git a/drivers/regulator/core.c b/drivers/regulator/core.c
-index dc3c67d..7e13a7f 100644
+index dc3c67db..7e13a7fa 100644
 --- a/drivers/regulator/core.c
 +++ b/drivers/regulator/core.c
 @@ -53,6 +53,53 @@ static LIST_HEAD(regulator_supply_alias_list);
@@ -2095,7 +2095,7 @@ index dc3c67d..7e13a7f 100644
  		/* We log since this may kill the system if it goes
  		 * wrong. */
 diff --git a/drivers/regulator/proxy-consumer.c b/drivers/regulator/proxy-consumer.c
-index 3c44845..4c598a9 100644
+index 3c448456..4c598a94 100644
 --- a/drivers/regulator/proxy-consumer.c
 +++ b/drivers/regulator/proxy-consumer.c
 @@ -15,6 +15,7 @@
@@ -2198,7 +2198,7 @@ index 3c44845..4c598a9 100644
   * regulator_proxy_consumer_unregister() - unregister the proxy consumers of a
   *					   device and remove their boot time
 diff --git a/drivers/regulator/rpmh-regulator.c b/drivers/regulator/rpmh-regulator.c
-index 9c73d71..eff8df8 100644
+index 9c73d712..eff8df8d 100644
 --- a/drivers/regulator/rpmh-regulator.c
 +++ b/drivers/regulator/rpmh-regulator.c
 @@ -8,6 +8,8 @@
@@ -2515,7 +2515,7 @@ index 9c73d71..eff8df8 100644
  	 * Check if the aggregated sleep set parameter values differ from the
  	 * aggregated active set parameter values.
 diff --git a/drivers/scsi/ufs/ufs-qcom-ice.c b/drivers/scsi/ufs/ufs-qcom-ice.c
-index ffaa013..835876e 100644
+index ffaa013e..835876ec 100644
 --- a/drivers/scsi/ufs/ufs-qcom-ice.c
 +++ b/drivers/scsi/ufs/ufs-qcom-ice.c
 @@ -9,6 +9,7 @@
@@ -2619,7 +2619,7 @@ index ffaa013..835876e 100644
  	return 0;
  }
 diff --git a/drivers/scsi/ufs/ufs-qcom.c b/drivers/scsi/ufs/ufs-qcom.c
-index f21692e..5f94731 100644
+index f21692ee..5f947318 100644
 --- a/drivers/scsi/ufs/ufs-qcom.c
 +++ b/drivers/scsi/ufs/ufs-qcom.c
 @@ -25,6 +25,7 @@
@@ -3110,7 +3110,7 @@ index f21692e..5f94731 100644
  
  MODULE_LICENSE("GPL v2");
 diff --git a/drivers/scsi/ufs/ufshcd-crypto-qti.c b/drivers/scsi/ufs/ufshcd-crypto-qti.c
-index 15107fc..43df7d1 100644
+index 15107fc5..43df7d17 100644
 --- a/drivers/scsi/ufs/ufshcd-crypto-qti.c
 +++ b/drivers/scsi/ufs/ufshcd-crypto-qti.c
 @@ -8,6 +8,7 @@
@@ -3238,7 +3238,7 @@ index 15107fc..43df7d1 100644
  
  out:
 diff --git a/drivers/scsi/ufs/ufshcd-crypto.c b/drivers/scsi/ufs/ufshcd-crypto.c
-index 7604c07..33a1725 100644
+index 7604c074..33a17252 100644
 --- a/drivers/scsi/ufs/ufshcd-crypto.c
 +++ b/drivers/scsi/ufs/ufshcd-crypto.c
 @@ -5,6 +5,7 @@
@@ -3271,7 +3271,7 @@ index 7604c07..33a1725 100644
  	for (slot = 0; slot < hba->ksm.num_slots; slot++)
  		hba->ksm.ksm_ll_ops.keyslot_evict(&hba->ksm, NULL, slot);
 diff --git a/drivers/scsi/ufs/ufshcd.c b/drivers/scsi/ufs/ufshcd.c
-index e1eee66..5769257 100644
+index e1eee663..57692570 100644
 --- a/drivers/scsi/ufs/ufshcd.c
 +++ b/drivers/scsi/ufs/ufshcd.c
 @@ -15,6 +15,7 @@
@@ -3840,7 +3840,7 @@ index e1eee66..5769257 100644
  	if (err) {
  		dev_err(hba->dev, "Host controller enable failed\n");
 diff --git a/drivers/scsi/ufs/ufshcd.h b/drivers/scsi/ufs/ufshcd.h
-index 3a94897..58ec42f 100644
+index 3a948972..58ec42fd 100644
 --- a/drivers/scsi/ufs/ufshcd.h
 +++ b/drivers/scsi/ufs/ufshcd.h
 @@ -1062,6 +1062,9 @@ static inline void ufshcd_rmwl(struct ufs_hba *hba, u32 mask, u32 val, u32 reg)
@@ -3854,7 +3854,7 @@ index 3a94897..58ec42f 100644
  int ufshcd_link_recovery(struct ufs_hba *hba);
  int ufshcd_make_hba_operational(struct ufs_hba *hba);
 diff --git a/drivers/usb/dwc3/dwc3-msm-core.c b/drivers/usb/dwc3/dwc3-msm-core.c
-index ebbd7ca..8028b63 100644
+index ebbd7ca9..8028b638 100644
 --- a/drivers/usb/dwc3/dwc3-msm-core.c
 +++ b/drivers/usb/dwc3/dwc3-msm-core.c
 @@ -3148,10 +3148,21 @@ void dwc3_msm_notify_event(struct dwc3 *dwc,
@@ -3912,7 +3912,7 @@ index ebbd7ca..8028b63 100644
  
  	/* Assumes dwc3 is the first DT child of dwc3-msm */
 diff --git a/include/linux/regulator/machine.h b/include/linux/regulator/machine.h
-index 8a56f03..7ca0bdf 100644
+index 8a56f033..7ca0bdfe 100644
 --- a/include/linux/regulator/machine.h
 +++ b/include/linux/regulator/machine.h
 @@ -248,10 +248,21 @@ struct regulator_init_data {
@@ -3939,7 +3939,7 @@ index 8a56f03..7ca0bdf 100644
  static inline int regulator_suspend_prepare(suspend_state_t state)
 diff --git a/include/linux/ufs-crypto-handoff.h b/include/linux/ufs-crypto-handoff.h
 new file mode 100644
-index 0000000..554bd7b
+index 00000000..554bd7b4
 --- /dev/null
 +++ b/include/linux/ufs-crypto-handoff.h
 @@ -0,0 +1,22 @@

@@ -1,7 +1,7 @@
 From 3d4bbd51a5c148da424297af7cc53571e3131e4c Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:29 +0800
-Subject: [PATCH 7/8] quest3: display/GPU/EVA/video/Wi-Fi handoff adaptations
+Subject: [PATCH 07/10] quest3: display/GPU/EVA/video/Wi-Fi handoff adaptations
  (port from R73)
 
 ---
@@ -33,7 +33,7 @@ Subject: [PATCH 7/8] quest3: display/GPU/EVA/video/Wi-Fi handoff adaptations
  25 files changed, 638 insertions(+), 44 deletions(-)
 
 diff --git a/drivers/gpu/msm/Kconfig b/drivers/gpu/msm/Kconfig
-index 5d37a2b..c192e60 100644
+index 5d37a2bb..c192e600 100644
 --- a/drivers/gpu/msm/Kconfig
 +++ b/drivers/gpu/msm/Kconfig
 @@ -12,6 +12,21 @@ config QCOM_KGSL
@@ -59,7 +59,7 @@ index 5d37a2b..c192e60 100644
  	tristate "Qualcomm Technologies, Inc. GPU frequency governor"
  	depends on PM_DEVFREQ && QCOM_KGSL
 diff --git a/drivers/gpu/msm/adreno_gen7_gmu.c b/drivers/gpu/msm/adreno_gen7_gmu.c
-index 052af02..135522f 100644
+index 052af02d..135522f4 100644
 --- a/drivers/gpu/msm/adreno_gen7_gmu.c
 +++ b/drivers/gpu/msm/adreno_gen7_gmu.c
 @@ -649,8 +649,17 @@ static int gen7_complete_rpmh_votes(struct gen7_gmu_device *gmu,
@@ -82,7 +82,7 @@ index 052af02..135522f 100644
  	return ret;
  }
 diff --git a/drivers/gpu/msm/adreno_gen7_hwsched.c b/drivers/gpu/msm/adreno_gen7_hwsched.c
-index 75c479e..5e97a8c 100644
+index 75c479e9..5e97a8cf 100644
 --- a/drivers/gpu/msm/adreno_gen7_hwsched.c
 +++ b/drivers/gpu/msm/adreno_gen7_hwsched.c
 @@ -367,6 +367,50 @@ void gen7_hwsched_snapshot(struct adreno_device *adreno_dev,
@@ -146,7 +146,7 @@ index 75c479e..5e97a8c 100644
  	if (ret)
  		goto clks_gdsc_off;
 diff --git a/drivers/gpu/msm/adreno_gen7_hwsched_hfi.c b/drivers/gpu/msm/adreno_gen7_hwsched_hfi.c
-index f818b16..f52b41a 100644
+index f818b164..f52b41a0 100644
 --- a/drivers/gpu/msm/adreno_gen7_hwsched_hfi.c
 +++ b/drivers/gpu/msm/adreno_gen7_hwsched_hfi.c
 @@ -1022,6 +1022,17 @@ static struct hfi_mem_alloc_entry *get_mem_alloc_entry(
@@ -168,7 +168,7 @@ index f818b16..f52b41a 100644
  }
  
 diff --git a/drivers/gpu/msm/kgsl.c b/drivers/gpu/msm/kgsl.c
-index fe40c36..22de58d 100644
+index fe40c36b..22de58d1 100644
 --- a/drivers/gpu/msm/kgsl.c
 +++ b/drivers/gpu/msm/kgsl.c
 @@ -5056,6 +5056,12 @@ static unsigned long get_svm_unmapped_area(struct file *file,
@@ -185,7 +185,7 @@ index fe40c36..22de58d 100644
  	iova = kgsl_mmu_find_svm_region(private->pagetable, start, end,
  		len, align);
 diff --git a/drivers/gpu/msm/kgsl_iommu.c b/drivers/gpu/msm/kgsl_iommu.c
-index 13c2b65..11c170e 100644
+index 13c2b658..11c170ed 100644
 --- a/drivers/gpu/msm/kgsl_iommu.c
 +++ b/drivers/gpu/msm/kgsl_iommu.c
 @@ -4,6 +4,8 @@
@@ -628,7 +628,7 @@ index 13c2b65..11c170e 100644
  	}
  
 diff --git a/drivers/gpu/msm/kgsl_iommu.h b/drivers/gpu/msm/kgsl_iommu.h
-index cb7078f..bfae797 100644
+index cb7078fa..bfae7970 100644
 --- a/drivers/gpu/msm/kgsl_iommu.h
 +++ b/drivers/gpu/msm/kgsl_iommu.h
 @@ -70,6 +70,16 @@
@@ -658,7 +658,7 @@ index cb7078f..bfae797 100644
  
  /*
 diff --git a/drivers/net/wireless/cnss2/main.c b/drivers/net/wireless/cnss2/main.c
-index a03743c..3ce376d 100644
+index a03743c6..3ce376d2 100644
 --- a/drivers/net/wireless/cnss2/main.c
 +++ b/drivers/net/wireless/cnss2/main.c
 @@ -2774,20 +2774,6 @@ static void cnss_unregister_ramdump_v1(struct cnss_plat_data *plat_priv)
@@ -697,7 +697,7 @@ index a03743c..3ce376d 100644
  
  	info_v2->ramdump_dev = cnss_create_ramdump_device(plat_priv);
 diff --git a/techpack/display/msm/dsi/dsi_clk_manager.c b/techpack/display/msm/dsi/dsi_clk_manager.c
-index 86f74dd..d1ed499 100644
+index 86f74dd7..d1ed4993 100644
 --- a/techpack/display/msm/dsi/dsi_clk_manager.c
 +++ b/techpack/display/msm/dsi/dsi_clk_manager.c
 @@ -10,6 +10,8 @@
@@ -731,7 +731,7 @@ index 86f74dd..d1ed499 100644
  			DSI_LINK_CLK_START, master_ndx);
  		if (rc) {
 diff --git a/techpack/display/msm/dsi/dsi_display.c b/techpack/display/msm/dsi/dsi_display.c
-index d46bd59..219941a 100644
+index d46bd596..219941a7 100644
 --- a/techpack/display/msm/dsi/dsi_display.c
 +++ b/techpack/display/msm/dsi/dsi_display.c
 @@ -25,6 +25,8 @@
@@ -856,7 +856,7 @@ index d46bd59..219941a 100644
  		if (rc) {
  			DSI_ERR("[%s]failed to enable DSI video engine, rc=%d\n",
 diff --git a/techpack/display/msm/dsi/dsi_drm.c b/techpack/display/msm/dsi/dsi_drm.c
-index 331743f..91fe4be 100644
+index 331743fa..91fe4be2 100644
 --- a/techpack/display/msm/dsi/dsi_drm.c
 +++ b/techpack/display/msm/dsi/dsi_drm.c
 @@ -15,6 +15,8 @@
@@ -885,7 +885,7 @@ index 331743f..91fe4be 100644
  	if (rc)
  		DSI_ERR("Continuous splash pipeline cleanup failed, rc=%d\n",
 diff --git a/techpack/display/msm/dsi/dsi_panel.c b/techpack/display/msm/dsi/dsi_panel.c
-index 684215a..54a4d75 100644
+index 684215aa..54a4d75f 100644
 --- a/techpack/display/msm/dsi/dsi_panel.c
 +++ b/techpack/display/msm/dsi/dsi_panel.c
 @@ -23,6 +23,8 @@
@@ -921,7 +921,7 @@ index 684215a..54a4d75 100644
  	if (rc) {
  		DSI_ERR("[%s] failed to reset panel, rc=%d\n", panel->name, rc);
 diff --git a/techpack/display/msm/msm_atomic.c b/techpack/display/msm/msm_atomic.c
-index f23aea3..d7efa2a 100644
+index f23aea3b..d7efa2a2 100644
 --- a/techpack/display/msm/msm_atomic.c
 +++ b/techpack/display/msm/msm_atomic.c
 @@ -24,6 +24,8 @@
@@ -1003,7 +1003,7 @@ index f23aea3..d7efa2a 100644
  
  	drm_atomic_state_put(state);
 diff --git a/techpack/display/msm/msm_smmu.c b/techpack/display/msm/msm_smmu.c
-index 1c131e7..cadae9b 100644
+index 1c131e72..cadae9b9 100644
 --- a/techpack/display/msm/msm_smmu.c
 +++ b/techpack/display/msm/msm_smmu.c
 @@ -442,8 +442,9 @@ static int msm_smmu_fault_handler(struct iommu_domain *domain,
@@ -1019,7 +1019,7 @@ index 1c131e7..cadae9b 100644
  	/*
  	 * return -ENOSYS to allow smmu driver to dump out useful
 diff --git a/techpack/display/msm/sde/sde_crtc.c b/techpack/display/msm/sde/sde_crtc.c
-index dd3038c..c8f6226 100644
+index dd3038c3..c8f62264 100644
 --- a/techpack/display/msm/sde/sde_crtc.c
 +++ b/techpack/display/msm/sde/sde_crtc.c
 @@ -43,6 +43,8 @@
@@ -1072,7 +1072,7 @@ index dd3038c..c8f6226 100644
  	}
  	sde_crtc->kickoff_in_progress = false;
 diff --git a/techpack/display/msm/sde/sde_encoder.c b/techpack/display/msm/sde/sde_encoder.c
-index d89d574..7096340 100644
+index d89d574c..7096340e 100644
 --- a/techpack/display/msm/sde/sde_encoder.c
 +++ b/techpack/display/msm/sde/sde_encoder.c
 @@ -44,6 +44,8 @@
@@ -1104,7 +1104,7 @@ index d89d574..7096340 100644
  	sde_encoder_control_te(drm_enc, true);
  }
 diff --git a/techpack/display/msm/sde/sde_kms.c b/techpack/display/msm/sde/sde_kms.c
-index 4fc1fde..f54ec37 100644
+index 4fc1fde6..f54ec377 100644
 --- a/techpack/display/msm/sde/sde_kms.c
 +++ b/techpack/display/msm/sde/sde_kms.c
 @@ -23,6 +23,7 @@
@@ -1364,7 +1364,7 @@ index 4fc1fde..f54ec37 100644
  			SDE_POWER_EVENT_POST_ENABLE |
  			SDE_POWER_EVENT_PRE_DISABLE,
 diff --git a/techpack/display/msm/sde/sde_plane.c b/techpack/display/msm/sde/sde_plane.c
-index f7dce1a..f654abc 100644
+index f7dce1a6..f654abc0 100644
 --- a/techpack/display/msm/sde/sde_plane.c
 +++ b/techpack/display/msm/sde/sde_plane.c
 @@ -37,6 +37,8 @@
@@ -1393,7 +1393,7 @@ index f7dce1a..f654abc 100644
  
  	return 0;
 diff --git a/techpack/display/msm/sde_rsc.c b/techpack/display/msm/sde_rsc.c
-index fc07de5..448ff61 100644
+index fc07de58..448ff61e 100644
 --- a/techpack/display/msm/sde_rsc.c
 +++ b/techpack/display/msm/sde_rsc.c
 @@ -23,6 +23,7 @@
@@ -1496,7 +1496,7 @@ index fc07de5..448ff61 100644
  	pr_info("sde rsc index:%d probed successfully\n",
  				index);
 diff --git a/techpack/display/msm/sde_rsc_hw_v3.c b/techpack/display/msm/sde_rsc_hw_v3.c
-index 5ab985d..48ef9da 100644
+index 5ab985d8..48ef9dab 100644
 --- a/techpack/display/msm/sde_rsc_hw_v3.c
 +++ b/techpack/display/msm/sde_rsc_hw_v3.c
 @@ -5,6 +5,7 @@
@@ -1529,7 +1529,7 @@ index 5ab985d..48ef9da 100644
  		if (rc)
  			pr_err("power collapse - mode 2 entry failed\n");
 diff --git a/techpack/eva/msm/eva/cvp_fw_load.c b/techpack/eva/msm/eva/cvp_fw_load.c
-index 184b368..aac5c8c 100644
+index 184b3686..aac5c8cc 100644
 --- a/techpack/eva/msm/eva/cvp_fw_load.c
 +++ b/techpack/eva/msm/eva/cvp_fw_load.c
 @@ -18,6 +18,8 @@
@@ -1566,7 +1566,7 @@ index 184b368..aac5c8c 100644
  		dprintk(CVP_ERR, "%s: error %d authenticating \"%s\"\n",
  				__func__, rc, firmware_name);
 diff --git a/techpack/eva/msm/eva/cvp_hfi.c b/techpack/eva/msm/eva/cvp_hfi.c
-index b153016..39c7c21 100644
+index b153016d..39c7c219 100644
 --- a/techpack/eva/msm/eva/cvp_hfi.c
 +++ b/techpack/eva/msm/eva/cvp_hfi.c
 @@ -87,6 +87,7 @@ static bool __is_session_valid(struct iris_hfi_device *device,
@@ -1641,7 +1641,7 @@ index b153016..39c7c21 100644
  	dprintk(CVP_CORE, "Done with interrupt enabling\n");
  	device->intr_status = 0;
 diff --git a/techpack/eva/msm/eva/msm_cvp_dsp.c b/techpack/eva/msm/eva/msm_cvp_dsp.c
-index d7ddf55..c52e4c6 100644
+index d7ddf554..c52e4c65 100644
 --- a/techpack/eva/msm/eva/msm_cvp_dsp.c
 +++ b/techpack/eva/msm/eva/msm_cvp_dsp.c
 @@ -2022,6 +2022,14 @@ wait_dsp:
@@ -1660,7 +1660,7 @@ index d7ddf55..c52e4c6 100644
  	}
  
 diff --git a/techpack/eva/msm/eva/msm_cvp_res_parse.c b/techpack/eva/msm/eva/msm_cvp_res_parse.c
-index f90ed83..0ec1b29 100644
+index f90ed836..0ec1b292 100644
 --- a/techpack/eva/msm/eva/msm_cvp_res_parse.c
 +++ b/techpack/eva/msm/eva/msm_cvp_res_parse.c
 @@ -489,7 +489,10 @@ static int msm_cvp_populate_mem_cdsp(struct device *dev,
@@ -1676,7 +1676,7 @@ index f90ed83..0ec1b29 100644
  	}
  	res->mem_cdsp.dev = dev;
 diff --git a/techpack/video/driver/vidc/src/msm_vidc_memory.c b/techpack/video/driver/vidc/src/msm_vidc_memory.c
-index 4158254..353e842 100644
+index 4158254b..353e8424 100644
 --- a/techpack/video/driver/vidc/src/msm_vidc_memory.c
 +++ b/techpack/video/driver/vidc/src/msm_vidc_memory.c
 @@ -10,7 +10,7 @@

@@ -53,3 +53,72 @@ CONFIG_PSTORE_PMSG=y
 
 # Diagnostic deadman/banner driver added by patch 0003.
 CONFIG_QUEST_HANDOFF=y
+
+# ---------------------------------------------------------------------------
+# KernelSU (BakaSU) in-kernel root — code added by the KSU series patch.
+# Matches R73 r73-local.config. Independent of the singularity jailbreak:
+# singularity provides the runtime EL1 root for kexec; KSU provides the
+# persistent, manager-driven root inside the booted target kernel.
+# ---------------------------------------------------------------------------
+CONFIG_KSU=y
+# CONFIG_KSU_DEBUG is not set
+# CONFIG_KSU_TOOLKIT_SUPPORT is not set
+CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%"
+# CONFIG_KSU_DISABLE_MANAGER is not set
+# CONFIG_KSU_DISABLE_POLICY is not set
+CONFIG_KSU_MULTI_MANAGER_SUPPORT=y
+CONFIG_KSU_TRACEPOINT_HOOK=y
+# CONFIG_KSU_MANUAL_HOOK is not set
+# CONFIG_KSU_SUSFS is not set
+
+# ---------------------------------------------------------------------------
+# NTSync — NT synchronization primitive emulation. Built-in (=y) as R73 does;
+# the earlier modpost failure only happened when building it as a module.
+# ---------------------------------------------------------------------------
+CONFIG_NTSYNC=y
+
+# ---------------------------------------------------------------------------
+# Droidspaces container prerequisites (non-GKI 5.10 list, per R73
+# tools/quest3s/DROIDSPACES.md). These are only kernel prerequisites; running
+# containers still needs userspace + SELinux + cgroup-mount work on device.
+# If they interfere with first-boot bring-up, this whole block can be removed.
+# ---------------------------------------------------------------------------
+CONFIG_SYSVIPC=y
+CONFIG_SYSVIPC_SYSCTL=y
+CONFIG_POSIX_MQUEUE=y
+CONFIG_POSIX_MQUEUE_SYSCTL=y
+CONFIG_FHANDLE=y
+CONFIG_CHECKPOINT_RESTORE=y
+CONFIG_IPC_NS=y
+CONFIG_USER_NS=y
+CONFIG_PID_NS=y
+CONFIG_CGROUP_PIDS=y
+CONFIG_CGROUP_DEVICE=y
+CONFIG_PROC_CHILDREN=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_TMPFS_XATTR=y
+# netfilter / nftables / ipset stack
+CONFIG_BRIDGE_NETFILTER=y
+CONFIG_NETFILTER_FAMILY_BRIDGE=y
+CONFIG_NF_LOG_COMMON=y
+CONFIG_NF_TABLES=y
+CONFIG_NF_TABLES_INET=y
+CONFIG_NFT_CT=y
+CONFIG_NFT_COUNTER=y
+CONFIG_NFT_LOG=y
+CONFIG_NFT_MASQ=y
+CONFIG_NFT_REDIR=y
+CONFIG_NFT_NAT=y
+CONFIG_NFT_COMPAT=y
+CONFIG_NETFILTER_XT_SET=y
+CONFIG_NETFILTER_XT_TARGET_LOG=y
+CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+CONFIG_NETFILTER_XT_MATCH_RECENT=y
+CONFIG_IP_SET=y
+CONFIG_IP_SET_MAX=256
+CONFIG_IP_SET_HASH_IP=y
+CONFIG_IP_SET_HASH_NET=y
+CONFIG_NF_TABLES_IPV4=y
+CONFIG_NF_LOG_IPV4=y
+CONFIG_NF_TABLES_IPV6=y
+CONFIG_NF_LOG_IPV6=y

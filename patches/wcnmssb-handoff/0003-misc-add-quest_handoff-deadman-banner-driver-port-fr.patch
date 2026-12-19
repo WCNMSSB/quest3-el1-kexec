@@ -1,8 +1,8 @@
 From f2dc15c3d7679c96d2d20f585dd78d33153e59e1 Mon Sep 17 00:00:00 2001
 From: Quest3 Handoff Port <port@localhost>
 Date: Sat, 19 Dec 2026 17:05:23 +0800
-Subject: [PATCH 3/8] misc: add quest_handoff deadman/banner driver (port from
- R73)
+Subject: [PATCH 03/10] misc: add quest_handoff deadman/banner driver (port
+ from R73)
 
 ---
  drivers/misc/Kconfig         |  12 +++
@@ -12,7 +12,7 @@ Subject: [PATCH 3/8] misc: add quest_handoff deadman/banner driver (port from
  create mode 100644 drivers/misc/quest_handoff.c
 
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
-index 1b6acd9..2beca72 100644
+index 1b6acd97..2beca722 100644
 --- a/drivers/misc/Kconfig
 +++ b/drivers/misc/Kconfig
 @@ -520,4 +520,16 @@ source "drivers/misc/habanalabs/Kconfig"
@@ -33,7 +33,7 @@ index 1b6acd9..2beca72 100644
 +
  endmenu
 diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
-index f3c43a3..6f9d015 100644
+index f3c43a33..6f9d0158 100644
 --- a/drivers/misc/Makefile
 +++ b/drivers/misc/Makefile
 @@ -66,3 +66,4 @@ qseecom-mod-$(CONFIG_QSEECOM)  := qseecom.o
@@ -43,7 +43,7 @@ index f3c43a3..6f9d015 100644
 +obj-$(CONFIG_QUEST_HANDOFF)	+= quest_handoff.o
 diff --git a/drivers/misc/quest_handoff.c b/drivers/misc/quest_handoff.c
 new file mode 100644
-index 0000000..a4c20b3
+index 00000000..a4c20b3d
 --- /dev/null
 +++ b/drivers/misc/quest_handoff.c
 @@ -0,0 +1,138 @@
